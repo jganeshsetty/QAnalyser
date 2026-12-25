@@ -69,7 +69,7 @@ jobs:
         run: |
           PARAMS=$(jq -n '{
             commands: [
-              "set -euo pipefail",
+              "set -eu",
               "sudo -u ubuntu git -C /opt/qanalyser fetch origin main",
               "sudo -u ubuntu git -C /opt/qanalyser reset --hard origin/main",
               "cd /opt/qanalyser/deploy/aws && docker compose up -d --build --remove-orphans --wait --wait-timeout 240",
