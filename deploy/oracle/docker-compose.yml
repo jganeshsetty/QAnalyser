@@ -1,0 +1,73 @@
+# Oracle Cloud Always Free Ampere A1 VM (Linux ARM64, 2 OCPUs, 12 GB RAM, 120 GB SSD spill at /mnt/spill)
+# Port 8000 is intentionally kept internal to the Docker bridge network; Caddy terminates Let's Encrypt HTTPS.
+
+services:
+  engine:
+    build:
+      context: ../../apps/engine
+      dockerfile: Dockerfile
+    image: qanalysis-engine:arm64
+    container_name: qanalysis-engine
+    platform: linux/arm64
+    restart: unless-stopped
+    env_file:
+      - .env.oracle
+    environment:
+      DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-8GB}
+      DUCKDB_THREADS: ${DUCKDB_THREADS:-2}
+      DUCKDB_TEMP_DIR: ${DUCKDB_TEMP_DIR:-/tmp/spill}
+      DUCKDB_MAX_TEMP_DIR_SIZE: ${DUCKDB_MAX_TEMP_DIR_SIZE:-110GB}
+      MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
+      MAX_OBJECT_EXPIRY_HOURS: ${MAX_OBJECT_EXPIRY_HOURS:-12}
+      TMPDIR: /tmp/spill
+    mem_limit: 10g
+    memswap_limit: 10g
+    cpus: "2.0"
+    volumes:
+      - /mnt/spill:/tmp/spill
+    expose:
+      - "8000"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: qanalysis-caddy
+    restart: unless-stopped
+    depends_on:
+      engine:
+        condition: service_healthy
+    environment:
+      ENGINE_DOMAIN: ${ENGINE_DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  caddy_data:
+  caddy_config:

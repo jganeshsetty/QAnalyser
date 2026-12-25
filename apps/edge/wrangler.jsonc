@@ -1,0 +1,54 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "qanalysis-edge",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-24",
+  "compatibility_flags": ["nodejs_compat"],
+  "upload_source_maps": true,
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "qanalysis-db",
+      "database_id": "debaa2b9-6cd7-435f-a718-c218d04ece6e",
+      "migrations_dir": "../../cloudflare/migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "DATASETS_BUCKET",
+      "bucket_name": "qanalysis-temp-datasets"
+    }
+  ],
+  // Hourly Cron Trigger: actively deletes R2 objects for jobs older than 12 hours
+  // and marks those jobs `expired` in D1 (24h R2 lifecycle rule remains as fallback safety net).
+  "triggers": {
+    "crons": ["0 * * * *"]
+  },
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 0.01
+    }
+  },
+  // Non-secret runtime configuration only (API-only Worker; frontend deploys on Vercel).
+  // Store all secrets via `wrangler secret put`:
+  //   R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_ENDPOINT_URL,
+  //   WORKER_SHARED_SECRET, LLM_API_KEY
+  "vars": {
+    "ENVIRONMENT": "development",
+    "STORAGE_MODE": "local_dev",
+    "ALLOWED_ORIGINS": "http://localhost:5173,https://<app>.vercel.app",
+    "R2_BUCKET_NAME": "qanalysis-temp-datasets",
+    "LLM_PROVIDER": "none",
+    "LLM_MODEL": "llama-3.3-70b-versatile",
+    "LLM_MAX_FINGERPRINT_BYTES": "24000",
+    "LLM_MAX_OUTPUT_TOKENS": "2048",
+    "ENGINE_BASE_URL": "http://localhost:8000",
+    "ENGINE_DISPATCH_TIMEOUT_MS": "15000"
+  }
+}

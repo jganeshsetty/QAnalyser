@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Builds
+dist/
+build/
+.wrangler/
+.dev.vars
+*.tsbuildinfo
+
+# Secrets & local env
+.env
+.env.*
+!.env.example
+
+# Temporary datasets & stress-test artifacts
+tmp/
+*.parquet
+*.duckdb
+*.duckdb.wal
+.qanalysis-local/
+
+# OS / Editor
+.DS_Store
+Thumbs.db

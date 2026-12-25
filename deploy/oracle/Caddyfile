@@ -1,0 +1,29 @@
+# Automatic Let's Encrypt HTTPS reverse proxy to the internal QAnalysis ARM64 engine.
+# Set ENGINE_DOMAIN in deploy/oracle/.env.oracle (e.g., <oracle-public-ip>.sslip.io).
+# Port 8000 is never exposed directly to the public internet.
+
+{$ENGINE_DOMAIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	request_body {
+		max_size 10MB
+	}
+
+	reverse_proxy engine:8000 {
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
+		transport http {
+			dial_timeout 10s
+			response_header_timeout 60s
+		}
+	}
+}

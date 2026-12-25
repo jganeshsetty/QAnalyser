@@ -1,0 +1,533 @@
+"""Pass 3: Safe JSON-to-DuckDB-SQL compiler enforcing strict whitelist and parameterization.
+
+ZERO raw LLM-generated SQL is ever accepted or executed.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+from pydantic import ValidationError
+
+from qengine.models import (
+    WHITELISTED_CLEANING_OPS,
+    AllowedCastType,
+    AllowedDateFormat,
+    CleaningRecipe,
+    CleaningRule,
+    DisguisedNullToken,
+    validate_safe_column_name,
+)
+from qengine.pii import build_mask_sql_expr
+from qengine.profiler import safe_bigint_expr, safe_double_expr
+
+ALLOWED_CAST_TYPES: frozenset[str] = frozenset(
+    {"DOUBLE", "BIGINT", "BOOLEAN", "DATE", "TIMESTAMP", "VARCHAR"}
+)
+ALLOWED_DATE_FORMATS: frozenset[str] = frozenset(
+    {
+        "%Y-%m-%d",
+        "%m/%d/%Y",
+        "%d/%m/%Y",
+        "%Y/%m/%d",
+        "%d-%m-%Y",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%dT%H:%M:%SZ",
+    }
+)
+
+
+class UnsafeRecipeError(ValueError):
+    """Raised when a recipe contains non-whitelisted ops, bad identifiers, or invalid parameters."""
+
+
+def quote_ident(name: str) -> str:
+    """Strictly validate and double-quote a column identifier for write/execution SQL."""
+    try:
+        validated = validate_safe_column_name(name)
+    except ValueError as exc:
+        raise UnsafeRecipeError(str(exc)) from exc
+    return '"' + validated.replace('"', '""') + '"'
+
+
+def quote_literal(val: str) -> str:
+    """Escape single quotes for display SQL literals (execution always prefers `?` params)."""
+    return "'" + val.replace("'", "''") + "'"
+
+
+StepKind = Literal[
+    "select_transform",
+    "filter_rows",
+    "drop_column",
+    "rename_column",
+    "clip_outliers_iqr",
+    "filter_outlier_iqr",
+    "impute_dynamic",
+    "dedup_exact",
+    "dedup_keys",
+]
+
+
+@dataclass(frozen=True)
+class CompiledStep:
+    """One validated immutable transformation step in the execution plan."""
+
+    step_index: int
+    rule: CleaningRule
+    kind: StepKind
+    target_column: str | None
+    select_expr_sql: str | None = None
+    where_sql: str | None = None
+    params: list[Any] = field(default_factory=list)
+    display_sql: str = ""
+    live_columns_before: tuple[str, ...] = ()
+    live_columns_after: tuple[str, ...] = ()
+    # Extra structured metadata for dynamic steps computed against live temp tables.
+    multiplier: float | None = None
+    impute_strategy: str | None = None
+    dedup_columns: tuple[str, ...] = ()
+    order_by_column: str | None = None
+    keep: str = "first"
+    new_name: str | None = None
+    disguised_tokens: tuple[str, ...] = ()
+    pii_type: str | None = None
+
+
+@dataclass(frozen=True)
+class SkippedRule:
+    rule: CleaningRule
+    reason: str
+
+
+@dataclass(frozen=True)
+class CompiledPlan:
+    """Validated compilation output ready for sequential out-of-core DuckDB execution."""
+
+    recipe: CleaningRecipe
+    initial_columns: tuple[str, ...]
+    final_columns: tuple[str, ...]
+    steps: list[CompiledStep]
+    skipped: list[SkippedRule]
+
+
+def _compile_cast_expr(quoted_col: str, target_type: AllowedCastType) -> tuple[str, str]:
+    if target_type not in ALLOWED_CAST_TYPES:
+        raise UnsafeRecipeError(f"Disallowed cast targetType: {target_type!r}")
+    as_str = f"trim(CAST({quoted_col} AS VARCHAR))"
+    if target_type == "DOUBLE":
+        expr = safe_double_expr(quoted_col)
+    elif target_type == "BIGINT":
+        expr = safe_bigint_expr(quoted_col)
+    elif target_type == "BOOLEAN":
+        expr = (
+            f"CASE WHEN {quoted_col} IS NULL THEN NULL "
+            f"WHEN lower({as_str}) IN ('true', 't', 'yes', 'y', '1') THEN TRUE "
+            f"WHEN lower({as_str}) IN ('false', 'f', 'no', 'n', '0') THEN FALSE "
+            f"ELSE TRY_CAST({as_str} AS BOOLEAN) END"
+        )
+    elif target_type == "DATE":
+        expr = f"TRY_CAST({as_str} AS DATE)"
+    elif target_type == "TIMESTAMP":
+        expr = f"TRY_CAST({as_str} AS TIMESTAMP)"
+    else:
+        expr = f"CAST({quoted_col} AS VARCHAR)"
+    return expr, expr
+
+
+def _compile_date_expr(quoted_col: str, formats: list[AllowedDateFormat]) -> tuple[str, list[Any], str]:
+    for fmt in formats:
+        if fmt not in ALLOWED_DATE_FORMATS:
+            raise UnsafeRecipeError(f"Disallowed date format: {fmt!r}")
+    trimmed = f"trim(CAST({quoted_col} AS VARCHAR))"
+    has_time = any("%H" in f for f in formats)
+    out_fmt = "%Y-%m-%d %H:%M:%S" if has_time else "%Y-%m-%d"
+
+    coalesce_parts = [f"try_strptime({trimmed}, ?)" for _ in formats]
+    coalesce_parts.append(f"TRY_CAST({trimmed} AS TIMESTAMP)")
+    expr = f"strftime(COALESCE({', '.join(coalesce_parts)}), ?)"
+    params: list[Any] = [*formats, out_fmt]
+
+    disp_parts = [f"try_strptime({trimmed}, {quote_literal(f)})" for f in formats]
+    disp_parts.append(f"TRY_CAST({trimmed} AS TIMESTAMP)")
+    display = f"strftime(COALESCE({', '.join(disp_parts)}), {quote_literal(out_fmt)})"
+    return expr, params, display
+
+
+def _compile_disguised_nulls_expr(
+    quoted_col: str,
+    tokens: list[DisguisedNullToken],
+) -> tuple[str, list[Any], str]:
+    as_str = f"CAST({quoted_col} AS VARCHAR)"
+    trimmed = f"trim({as_str})"
+    conditions: list[str] = []
+    disp_conditions: list[str] = []
+    params: list[Any] = []
+
+    trimmed_tokens = [t for t in tokens if t not in ("", " ")]
+    if "" in tokens:
+        conditions.append(f"{as_str} = ?")
+        params.append("")
+        disp_conditions.append(f"{as_str} = ''")
+    if " " in tokens:
+        conditions.append(f"({as_str} <> '' AND {trimmed} = '')")
+        disp_conditions.append(f"({as_str} <> '' AND {trimmed} = '')")
+    if trimmed_tokens:
+        placeholders = ", ".join("?" for _ in trimmed_tokens)
+        conditions.append(f"{trimmed} IN ({placeholders})")
+        params.extend(trimmed_tokens)
+        disp_lits = ", ".join(quote_literal(t) for t in trimmed_tokens)
+        disp_conditions.append(f"{trimmed} IN ({disp_lits})")
+
+    where_null = " OR ".join(conditions)
+    disp_where = " OR ".join(disp_conditions)
+    sql = f"CASE WHEN {where_null} THEN NULL ELSE {quoted_col} END"
+    display = f"CASE WHEN {disp_where} THEN NULL ELSE {quoted_col} END"
+    return sql, params, display
+
+
+def compile_recipe(
+    recipe_input: CleaningRecipe | dict[str, Any],
+    initial_columns: list[str],
+    *,
+    pii_salt: str,
+) -> CompiledPlan:
+    """Validate a CleaningRecipe and compile all enabled rules into safe parameterized steps."""
+    # Pre-check raw dict for non-whitelisted ops or raw SQL fields to emit crystal-clear error.
+    if isinstance(recipe_input, dict):
+        if "sql" in recipe_input or "rawSql" in recipe_input or "raw_sql" in recipe_input:
+            raise UnsafeRecipeError("Raw SQL fields are strictly forbidden in CleaningRecipe")
+        raw_rules = recipe_input.get("rules")
+        if isinstance(raw_rules, list):
+            for rr in raw_rules:
+                if isinstance(rr, dict):
+                    if "sql" in rr or "rawSql" in rr or "raw_sql" in rr:
+                        raise UnsafeRecipeError("Raw SQL fields are strictly forbidden in rules")
+                    op = rr.get("op")
+                    if op not in WHITELISTED_CLEANING_OPS:
+                        raise UnsafeRecipeError(f"Non-whitelisted cleaning op: {op!r}")
+
+    try:
+        recipe = (
+            recipe_input
+            if isinstance(recipe_input, CleaningRecipe)
+            else CleaningRecipe.model_validate(recipe_input)
+        )
+    except ValidationError as exc:
+        raise UnsafeRecipeError(f"Recipe failed strict schema validation: {exc}") from exc
+
+    live_cols = list(initial_columns)
+    steps: list[CompiledStep] = []
+    skipped: list[SkippedRule] = []
+
+    def require_col(col: str) -> str:
+        quoted = quote_ident(col)
+        if col not in live_cols:
+            raise UnsafeRecipeError(f"Unknown column referenced in recipe: {col!r}")
+        return quoted
+
+    for rule in recipe.rules:
+        if rule.op not in WHITELISTED_CLEANING_OPS:
+            raise UnsafeRecipeError(f"Non-whitelisted cleaning op: {rule.op!r}")
+
+        if not rule.enabled:
+            skipped.append(SkippedRule(rule=rule, reason="Disabled in approved recipe"))
+            continue
+
+        before_cols = tuple(live_cols)
+        idx = len(steps)
+        op = rule.op
+
+        if op == "trim_whitespace":
+            qcol = require_col(rule.column)
+            expr = f"CASE WHEN {qcol} IS NULL THEN NULL ELSE trim(CAST({qcol} AS VARCHAR)) END"
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="select_transform",
+                    target_column=rule.column,
+                    select_expr_sql=expr,
+                    params=[],
+                    display_sql=f"SELECT {expr} AS {qcol}",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "normalize_disguised_nulls":
+            qcol = require_col(rule.column)
+            expr, params, disp = _compile_disguised_nulls_expr(qcol, rule.tokens)
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="select_transform",
+                    target_column=rule.column,
+                    select_expr_sql=expr,
+                    params=params,
+                    display_sql=f"SELECT {disp} AS {qcol}",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                    disguised_tokens=tuple(rule.tokens),
+                )
+            )
+
+        elif op == "cast_type":
+            qcol = require_col(rule.column)
+            expr, disp = _compile_cast_expr(qcol, rule.target_type)
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="select_transform",
+                    target_column=rule.column,
+                    select_expr_sql=expr,
+                    params=[],
+                    display_sql=f"SELECT {disp} AS {qcol}",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "standardize_case":
+            qcol = require_col(rule.column)
+            trimmed = f"trim(CAST({qcol} AS VARCHAR))"
+            if rule.case_mode == "lower":
+                expr = f"CASE WHEN {qcol} IS NULL THEN NULL ELSE lower({trimmed}) END"
+            elif rule.case_mode == "upper":
+                expr = f"CASE WHEN {qcol} IS NULL THEN NULL ELSE upper({trimmed}) END"
+            else:  # title (portable across DuckDB versions without initcap)
+                expr = (
+                    f"CASE WHEN {qcol} IS NULL THEN NULL ELSE array_to_string("
+                    f"list_transform(string_split({trimmed}, ' '), "
+                    f"w -> CASE WHEN length(w) > 0 THEN concat(upper(substring(w, 1, 1)), lower(substring(w, 2))) ELSE '' END), "
+                    f"' ') END"
+                )
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="select_transform",
+                    target_column=rule.column,
+                    select_expr_sql=expr,
+                    params=[],
+                    display_sql=f"SELECT {expr} AS {qcol}",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "normalize_date_format":
+            qcol = require_col(rule.column)
+            expr, params, disp = _compile_date_expr(qcol, rule.input_formats)
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="select_transform",
+                    target_column=rule.column,
+                    select_expr_sql=expr,
+                    params=params,
+                    display_sql=f"SELECT {disp} AS {qcol}",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "impute_missing":
+            qcol = require_col(rule.column)
+            if rule.strategy == "drop_row":
+                steps.append(
+                    CompiledStep(
+                        step_index=idx,
+                        rule=rule,
+                        kind="filter_rows",
+                        target_column=rule.column,
+                        where_sql=f"{qcol} IS NOT NULL",
+                        params=[],
+                        display_sql=f"WHERE {qcol} IS NOT NULL",
+                        live_columns_before=before_cols,
+                        live_columns_after=before_cols,
+                    )
+                )
+            elif rule.strategy == "constant":
+                const_val = rule.constant_value
+                disp_val = (
+                    quote_literal(const_val) if isinstance(const_val, str) else repr(const_val)
+                )
+                expr = f"CASE WHEN {qcol} IS NULL THEN ? ELSE {qcol} END"
+                steps.append(
+                    CompiledStep(
+                        step_index=idx,
+                        rule=rule,
+                        kind="select_transform",
+                        target_column=rule.column,
+                        select_expr_sql=expr,
+                        params=[const_val],
+                        display_sql=f"SELECT CASE WHEN {qcol} IS NULL THEN {disp_val} ELSE {qcol} END AS {qcol}",
+                        live_columns_before=before_cols,
+                        live_columns_after=before_cols,
+                    )
+                )
+            else:
+                steps.append(
+                    CompiledStep(
+                        step_index=idx,
+                        rule=rule,
+                        kind="impute_dynamic",
+                        target_column=rule.column,
+                        impute_strategy=rule.strategy,
+                        display_sql=f"COALESCE({qcol}, <{rule.strategy.upper()}({qcol})>)",
+                        live_columns_before=before_cols,
+                        live_columns_after=before_cols,
+                    )
+                )
+
+        elif op == "clip_outliers_iqr":
+            qcol = require_col(rule.column)
+            if not (1.5 <= rule.multiplier <= 5.0):
+                raise UnsafeRecipeError(f"IQR multiplier out of safe range: {rule.multiplier}")
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="clip_outliers_iqr",
+                    target_column=rule.column,
+                    multiplier=float(rule.multiplier),
+                    display_sql=f"CLIP_IQR({qcol}, k={rule.multiplier})",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "filter_outlier_iqr":
+            qcol = require_col(rule.column)
+            if not (1.5 <= rule.multiplier <= 5.0):
+                raise UnsafeRecipeError(f"IQR multiplier out of safe range: {rule.multiplier}")
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="filter_outlier_iqr",
+                    target_column=rule.column,
+                    multiplier=float(rule.multiplier),
+                    display_sql=f"FILTER_IQR({qcol}, k={rule.multiplier})",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "drop_exact_duplicates":
+            for c in rule.columns:
+                require_col(c)
+            cols_sql = ", ".join(quote_ident(c) for c in rule.columns) if rule.columns else "*"
+            disp = (
+                "SELECT DISTINCT *"
+                if not rule.columns
+                else f"QUALIFY row_number() OVER (PARTITION BY {cols_sql}) = 1"
+            )
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="dedup_exact",
+                    target_column=None,
+                    dedup_columns=tuple(rule.columns),
+                    display_sql=disp,
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "deduplicate_by_keys":
+            for k in rule.keys:
+                require_col(k)
+            if rule.order_by is not None:
+                require_col(rule.order_by)
+            keys_sql = ", ".join(quote_ident(k) for k in rule.keys)
+            order_sql = (
+                f" ORDER BY {quote_ident(rule.order_by)} {'ASC' if rule.keep == 'first' else 'DESC'} NULLS LAST"
+                if rule.order_by
+                else ""
+            )
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="dedup_keys",
+                    target_column=rule.keys[0],
+                    dedup_columns=tuple(rule.keys),
+                    order_by_column=rule.order_by,
+                    keep=rule.keep,
+                    display_sql=f"QUALIFY row_number() OVER (PARTITION BY {keys_sql}{order_sql}) = 1",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "mask_pii":
+            qcol = require_col(rule.column)
+            mask = build_mask_sql_expr(qcol, rule.pii_type, rule.strategy, pii_salt)
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="select_transform",
+                    target_column=rule.column,
+                    select_expr_sql=mask.sql_expr,
+                    params=mask.params,
+                    display_sql=f"SELECT {mask.display_expr} AS {qcol}",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                    pii_type=rule.pii_type,
+                )
+            )
+
+        elif op == "drop_column":
+            qcol = require_col(rule.column)
+            if len(live_cols) <= 1:
+                raise UnsafeRecipeError("Cannot drop the last remaining column in dataset")
+            live_cols.remove(rule.column)
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="drop_column",
+                    target_column=rule.column,
+                    display_sql=f"EXCLUDE ({qcol})",
+                    live_columns_before=before_cols,
+                    live_columns_after=tuple(live_cols),
+                )
+            )
+
+        elif op == "rename_column":
+            qcol = require_col(rule.column)
+            qnew = quote_ident(rule.new_name)
+            if rule.new_name != rule.column and rule.new_name in live_cols:
+                raise UnsafeRecipeError(
+                    f"Cannot rename {rule.column!r} to existing column {rule.new_name!r}"
+                )
+            pos = live_cols.index(rule.column)
+            live_cols[pos] = rule.new_name
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="rename_column",
+                    target_column=rule.column,
+                    new_name=rule.new_name,
+                    display_sql=f"{qcol} AS {qnew}",
+                    live_columns_before=before_cols,
+                    live_columns_after=tuple(live_cols),
+                )
+            )
+
+    return CompiledPlan(
+        recipe=recipe,
+        initial_columns=tuple(initial_columns),
+        final_columns=tuple(live_cols),
+        steps=steps,
+        skipped=skipped,
+    )
