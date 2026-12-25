@@ -43,7 +43,7 @@ def _default_temp_dir() -> str:
 
 
 def _default_sqlite_path() -> str:
-    if os.name == "posix":
+    if os.name == "posix" and os.path.isdir("/var/lib/qanalysis-data") and os.access("/var/lib/qanalysis-data", os.W_OK):
         return "/var/lib/qanalysis-data/qanalysis.db"
     return os.path.join(".qanalysis-local", "qanalysis.db")
 
