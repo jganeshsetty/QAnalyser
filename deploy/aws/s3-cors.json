@@ -1,0 +1,28 @@
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": [
+        "https://<branch>.<app-id>.amplifyapp.com",
+        "http://localhost:5173",
+        "http://127.0.0.1:5173"
+      ],
+      "AllowedMethods": ["GET", "PUT", "HEAD"],
+      "AllowedHeaders": [
+        "Content-Type",
+        "Content-Length",
+        "Content-MD5",
+        "x-amz-content-sha256",
+        "x-amz-date",
+        "x-amz-checksum-crc32",
+        "x-amz-security-token"
+      ],
+      "ExposeHeaders": [
+        "ETag",
+        "Content-Length",
+        "Content-Type",
+        "x-amz-request-id"
+      ],
+      "MaxAgeSeconds": 3600
+    }
+  ]
+}

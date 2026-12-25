@@ -2,19 +2,18 @@
   "name": "qanalysis",
   "private": true,
   "version": "1.0.0",
-  "description": "Privacy-first, all-cloud, explainable data profiling and cleaning platform",
+  "description": "Privacy-first, AWS-cloud, explainable data profiling and cleaning platform",
   "workspaces": [
     "packages/contracts",
-    "apps/edge",
     "apps/web"
   ],
   "scripts": {
-    "build": "npm run build --workspace=@qanalysis/contracts && npm run build --workspace=@qanalysis/web && npm run typecheck --workspace=@qanalysis/edge",
-    "typecheck": "npm run typecheck --workspace=@qanalysis/contracts && npm run typecheck --workspace=@qanalysis/edge && npm run typecheck --workspace=@qanalysis/web",
-    "test:ts": "npm run test --workspace=@qanalysis/contracts && npm run test --workspace=@qanalysis/edge && npm run test --workspace=@qanalysis/web",
-    "test:engine": "uv run --directory apps/engine pytest -q",
+    "build": "npm run build --workspace=@qanalysis/contracts && npm run build --workspace=@qanalysis/web",
+    "typecheck": "npm run typecheck --workspace=@qanalysis/contracts && npm run typecheck --workspace=@qanalysis/web",
+    "test:ts": "npm run test --workspace=@qanalysis/contracts && npm run test --workspace=@qanalysis/web",
+    "test:engine": "apps/engine/.venv/Scripts/pytest.exe apps/engine/tests -q",
     "test": "npm run test:ts && npm run test:engine",
-    "dev:edge": "npm run dev --workspace=@qanalysis/edge",
+    "dev:api": "apps/engine/.venv/Scripts/uvicorn.exe qengine.aws_api:app --host 127.0.0.1 --port 8000 --reload",
     "dev:web": "npm run dev --workspace=@qanalysis/web",
     "lint": "npm run typecheck"
   },

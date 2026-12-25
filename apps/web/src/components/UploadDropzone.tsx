@@ -40,7 +40,7 @@ export interface UploadDropzoneProps {
   onSubmit: () => void;
   submitting: boolean;
   submitError: string | null;
-  storageMode: "r2" | "local_dev" | null;
+  storageMode: "s3" | "local_dev" | null;
 }
 
 const FORMAT_LABELS: Record<string, string> = {
@@ -408,8 +408,8 @@ export function UploadDropzone({
                 {submitting ? "Initializing job…" : "Upload & Profile in Cloud"}
               </Button>
               <p className="text-xs text-ink-muted text-center sm:text-right">
-                {storageMode === "r2"
-                  ? "Direct browser → Cloudflare R2 multipart PUT"
+                {storageMode === "s3"
+                  ? "Direct browser → Amazon S3 multipart PUT"
                   : storageMode === "local_dev"
                     ? "Local dev storage sink active"
                     : "Temporary 12-hour encrypted cloud workspace"}

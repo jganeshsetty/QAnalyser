@@ -84,7 +84,7 @@ export function Layout({
             <Badge
               variant="accent"
               className="hidden md:inline-flex py-1"
-              title="Active cleanup purges temporary files after 12 hours (24-hour R2 lifecycle fallback). Raw rows are never sent to LLMs."
+              title="Active cleanup purges temporary files after 12 hours (24-hour S3 lifecycle fallback). Raw rows are never sent to LLMs."
             >
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
               12h Auto-Delete · Zero Raw Rows
@@ -156,16 +156,14 @@ export function Layout({
             <span>Whitelisted operations only</span>
             <span aria-hidden="true">·</span>
             <span>
-              R2 {health?.freeTierPolicy.r2StorageClass ?? "Standard"} ·{" "}
-              {health?.freeTierPolicy.activeExpiryHours ?? 12}h purge (
-              {health?.freeTierPolicy.autoDeleteHours ?? 24}h fallback) · $
-              {health?.freeTierPolicy.egressCostUsd ?? 0} egress
+              S3 Standard · {health?.freeTierPolicy.activeExpiryHours ?? 12}h purge (
+              {health?.freeTierPolicy.autoDeleteHours ?? 24}h fallback)
             </span>
           </div>
           {health && (
             <div className="flex items-center gap-2 tabular-nums">
               <span className="rounded-md border border-border bg-surface-solid px-2 py-0.5 text-ink">
-                Storage: {health.storageMode === "r2" ? "Cloudflare R2" : "Local Dev"}
+                Storage: {health.storageMode === "s3" ? "Amazon S3" : "Local Dev"}
               </span>
               <span className="rounded-md border border-border bg-surface-solid px-2 py-0.5 text-ink">
                 Planner: {health.llmProvider === "none" ? "Deterministic" : health.llmProvider}

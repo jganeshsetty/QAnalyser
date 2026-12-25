@@ -1,20 +1,17 @@
-# qengine — Out-of-Core DuckDB Analytical Engine (Oracle Cloud ARM64)
+# qengine — Unified AWS FastAPI API & Out-of-Core DuckDB Engine
 
-Lean, single-purpose analytical worker built with **Python 3.12**, **DuckDB**, **Zstd Apache Parquet**, **Pydantic v2**, **FastAPI**, and **Uvicorn**. Intentionally excludes Pandas, Polars, and Pandera so 10–30 GB multi-file folders process out-of-core within the memory budget of an **Oracle Cloud Always Free Ampere A1 VM** (2 OCPUs, 12 GB RAM, 120 GB SSD spill volume at `/mnt/spill`).
+Lean, single-purpose backend built with **Python 3.12**, **DuckDB**, **Zstd Apache Parquet**, **Pydantic v2**, **SQLite (WAL)**, **boto3 (Amazon S3)**, **FastAPI**, and **Uvicorn**. Intentionally excludes Pandas, Polars, and Pandera so it fits comfortably on an **AWS EC2 `t4g.micro` ARM64** instance (2 vCPU, 1 GiB RAM + 2 GB swap, 20 GB `gp3` EBS).
 
 ## Key Runtime Features
-- **Oracle-Safe DuckDB Defaults:** `DUCKDB_MEMORY_LIMIT=8GB`, `DUCKDB_THREADS=2`, `DUCKDB_TEMP_DIR=/tmp/spill`, `DUCKDB_MAX_TEMP_DIR_SIZE=110GB`, `preserve_insertion_order=false`.
-- **Concurrency-1 Queue:** Asyncio FIFO queue (`MAX_CONCURRENT_JOBS=1`) keeps concurrent 20–30 GB jobs safely in `QUEUED` state instead of OOM-crashing the VM, while `GET /health` remains responsive and reports active/queued job counts and available spill disk space.
-- **Automatic Spill Cleanup:** Every job (success or failure) removes its temporary spill directory under `DUCKDB_TEMP_DIR` in a `finally` block.
-- **R2 Prefix Alignment:** Writes outputs strictly to `clean/{job_id}/` and `artifacts/{job_id}/` so both the hourly Cloudflare Cron purge (12h) and native R2 lifecycle rule (24h fallback) apply cleanly.
-
-## Run Modes
-- **Oracle Cloud ARM64 Docker + Caddy:** see [deploy/oracle/docker-compose.yml](../../deploy/oracle/docker-compose.yml) and [docs/DEPLOY_RUNBOOK.md](../../docs/DEPLOY_RUNBOOK.md).
-- **Local CLI:** `python -m qengine.cli run-local --input-dir <dir> --output-dir <dir> --dataset-name <name>`.
+- **Unified AWS API (`qengine.aws_api:app`):** Serves all `/api/*` job, presigned S3 upload/download, and health endpoints plus a Concurrency-1 FIFO asyncio queue (`MAX_CONCURRENT_JOBS=1`).
+- **IAM-Role S3 Storage (`STORAGE_MODE=s3`):** Zero static AWS access keys on EC2 — DuckDB `httpfs` reads temporary IMDSv2 IAM role credentials directly from `boto3`.
+- **SQLite Metadata DB (`aws_db.py`):** Stores metadata, sanitized fingerprints, recipes, SHA-256 lineage digests, and progress events in WAL mode on EBS (`$0/mo`). Never stores raw dataset rows or unmasked PII.
+- **Dual-Layer Retention:** Hourly background sweep purges S3 objects older than 12 hours, backed by the mandatory 24-hour S3 lifecycle + stale multipart abort rule ([s3-lifecycle.json](../../deploy/aws/s3-lifecycle.json)).
 
 ## Local Development & Tests
 ```powershell
 uv venv apps/engine/.venv
 uv pip install --python apps/engine/.venv/Scripts/python.exe -e "apps/engine[dev]"
+apps/engine/.venv/Scripts/uvicorn.exe qengine.aws_api:app --host 127.0.0.1 --port 8000 --reload
 apps/engine/.venv/Scripts/pytest.exe apps/engine/tests -v
 ```

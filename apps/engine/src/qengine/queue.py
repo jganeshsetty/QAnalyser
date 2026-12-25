@@ -58,8 +58,8 @@ def purge_job_spill_dirs(base_temp_dir: str | Path, job_id: str) -> int:
 class EngineJobQueue:
     """FIFO asyncio worker queue enforcing MAX_CONCURRENT_JOBS (default 1).
 
-    Prevents concurrent 20-30 GB jobs from exceeding the 12 GB RAM ceiling on an
-    Oracle Cloud Always Free Ampere A1 VM. Extra jobs wait safely in `queued` state
+    Prevents concurrent multi-GB jobs from exceeding the 1 GiB RAM ceiling on an
+    AWS EC2 t4g.micro instance. Extra jobs wait safely in `queued` state
     while FastAPI stays responsive to health checks and new submissions.
     """
 

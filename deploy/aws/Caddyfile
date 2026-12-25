@@ -1,7 +1,3 @@
-# Automatic Let's Encrypt HTTPS reverse proxy to the internal QAnalysis ARM64 engine.
-# Set ENGINE_DOMAIN in deploy/oracle/.env.oracle (e.g., <oracle-public-ip>.sslip.io).
-# Port 8000 is never exposed directly to the public internet.
-
 {$ENGINE_DOMAIN} {
 	encode zstd gzip
 

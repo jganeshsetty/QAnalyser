@@ -29,7 +29,7 @@ export const CreateJobResponseSchema = z.object({
   job: JobSummarySchema,
   jobToken: z.string().min(32),
   files: z.array(ManifestFileSchema),
-  storageMode: z.enum(["r2", "local_dev"]),
+  storageMode: z.enum(["s3", "local_dev"]),
 });
 export type CreateJobResponse = z.infer<typeof CreateJobResponseSchema>;
 
@@ -132,40 +132,3 @@ export const DownloadUrlsResponseSchema = z.object({
   auditReportUrl: z.string().url(),
 });
 export type DownloadUrlsResponse = z.infer<typeof DownloadUrlsResponseSchema>;
-
-// --- Worker Callback Payloads (Edge <-> Portable Analytical Container) ---
-
-export const WorkerProgressCallbackSchema = z.object({
-  jobId: z.string().min(1),
-  status: z
-    .enum(["profiling", "planning", "awaiting_review", "cleaning", "verifying"])
-    .optional(),
-  stageProgress: z.number().int().min(0).max(100),
-  stage: z.string().min(1).max(64),
-  level: EventLevelSchema.default("info"),
-  message: z.string().min(1).max(600),
-  metrics: z
-    .record(z.string(), z.union([z.number(), z.string(), z.boolean()]))
-    .optional(),
-});
-export type WorkerProgressCallback = z.infer<typeof WorkerProgressCallbackSchema>;
-
-export const WorkerFingerprintCallbackSchema = z.object({
-  jobId: z.string().min(1),
-  fingerprint: DatasetFingerprintSchema,
-});
-export type WorkerFingerprintCallback = z.infer<typeof WorkerFingerprintCallbackSchema>;
-
-export const WorkerCompleteCallbackSchema = z.object({
-  jobId: z.string().min(1),
-  audit: ComplianceAuditReportSchema,
-  reportObjectKey: z.string().min(1),
-});
-export type WorkerCompleteCallback = z.infer<typeof WorkerCompleteCallbackSchema>;
-
-export const WorkerFailCallbackSchema = z.object({
-  jobId: z.string().min(1),
-  errorCode: z.string().min(1).max(64),
-  errorMessage: z.string().min(1).max(1000),
-});
-export type WorkerFailCallback = z.infer<typeof WorkerFailCallbackSchema>;

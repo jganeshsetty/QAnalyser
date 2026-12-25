@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "qengine"
 version = "0.2.0"
-description = "Out-of-core DuckDB + Zstd Parquet analytical cleaning engine for QAnalysis on Oracle Cloud ARM64."
+description = "Out-of-core DuckDB + Zstd Parquet analytical cleaning engine & unified AWS FastAPI API for QAnalysis."
 requires-python = ">=3.11"
 dependencies = [
   "duckdb>=1.1.0,<2.0",

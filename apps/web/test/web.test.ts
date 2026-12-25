@@ -147,27 +147,27 @@ describe("manifest path sanitization & filtering", () => {
   });
 });
 
-describe("Vercel API base URL & cross-origin auth guard", () => {
+describe("AWS Amplify API base URL & cross-origin auth guard", () => {
   it("resolves VITE_API_BASE_URL cleanly and falls back to relative /api paths when unset", () => {
     expect(resolveApiBaseUrl("")).toBe("");
     expect(resolveApiBaseUrl("   ")).toBe("");
-    expect(resolveApiBaseUrl("https://qanalysis-edge.example.workers.dev///")).toBe(
-      "https://qanalysis-edge.example.workers.dev",
+    expect(resolveApiBaseUrl("https://54.123.45.67.sslip.io///")).toBe(
+      "https://54.123.45.67.sslip.io",
     );
 
     expect(buildApiUrl("/api/health", "")).toBe("/api/health");
-    expect(buildApiUrl("api/jobs", "https://qanalysis-edge.example.workers.dev/")).toBe(
-      "https://qanalysis-edge.example.workers.dev/api/jobs",
+    expect(buildApiUrl("api/jobs", "https://54.123.45.67.sslip.io/")).toBe(
+      "https://54.123.45.67.sslip.io/api/jobs",
     );
   });
 
-  it("allows local_dev bearer header only on page origin or configured API origin, never presigned R2 URLs", () => {
+  it("allows local_dev bearer header only on page origin or configured API origin, never presigned S3 URLs", () => {
     expect(
       isLocalDevJobUrl(
-        "http://127.0.0.1:8787/api/jobs/job-1/uploads/local/file-1/1",
+        "http://127.0.0.1:8000/api/jobs/job-1/uploads/local/file-1/1",
         "job-1",
         "uploads",
-        "http://127.0.0.1:8787",
+        "http://127.0.0.1:8000",
       ),
     ).toBe(true);
 
@@ -176,16 +176,16 @@ describe("Vercel API base URL & cross-origin auth guard", () => {
         "https://evil.example.com/api/jobs/job-1/uploads/local/file-1/1",
         "job-1",
         "uploads",
-        "https://qanalysis-edge.example.workers.dev",
+        "https://54.123.45.67.sslip.io",
       ),
     ).toBe(false);
 
     expect(
       isLocalDevJobUrl(
-        "https://acct.r2.cloudflarestorage.com/bucket/clean/job-1/part-000.parquet?X-Amz-Signature=abc",
+        "https://qanalyser-temp.s3.us-east-1.amazonaws.com/clean/job-1/part-000.parquet?X-Amz-Signature=abc",
         "job-1",
         "downloads",
-        "https://qanalysis-edge.example.workers.dev",
+        "https://54.123.45.67.sslip.io",
       ),
     ).toBe(false);
   });

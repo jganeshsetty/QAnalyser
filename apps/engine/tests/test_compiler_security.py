@@ -2,15 +2,11 @@
 
 from __future__ import annotations
 
-import time
-
 import pytest
-from fastapi import HTTPException
 from pydantic import ValidationError
 
 from qengine.compiler import UnsafeRecipeError, compile_recipe, quote_ident
 from qengine.models import CleaningRecipe
-from qengine.server import sign_hmac_payload, verify_hmac_request
 from qengine.storage import StorageSecurityError, sanitize_object_key
 
 
@@ -207,48 +203,3 @@ def test_storage_path_traversal_guard() -> None:
     for bad_key in ("../secret", "a/../../b", "/etc/passwd", "C:/Windows/win.ini", "a\x00b"):
         with pytest.raises(StorageSecurityError):
             sanitize_object_key(bad_key)
-
-
-def test_hmac_verification_and_replay_window() -> None:
-    secret = "test_shared_hmac_secret_123456"
-    body = b'{"jobId":"job_1"}'
-    now = 1_700_000_000
-    ts = str(now)
-    sig = sign_hmac_payload(secret, ts, body)
-
-    verify_hmac_request(
-        secret=secret,
-        timestamp_header=ts,
-        signature_header=sig,
-        raw_body=body,
-        now_epoch=now + 120,
-    )
-
-    with pytest.raises(HTTPException) as exc_replay:
-        verify_hmac_request(
-            secret=secret,
-            timestamp_header=ts,
-            signature_header=sig,
-            raw_body=body,
-            now_epoch=now + 301,
-        )
-    assert exc_replay.value.status_code == 401
-
-    with pytest.raises(HTTPException) as exc_bad_sig:
-        verify_hmac_request(
-            secret=secret,
-            timestamp_header=ts,
-            signature_header="0" * 64,
-            raw_body=body,
-            now_epoch=now,
-        )
-    assert exc_bad_sig.value.status_code == 401
-
-    with pytest.raises(HTTPException) as exc_no_secret:
-        verify_hmac_request(
-            secret="",
-            timestamp_header=str(int(time.time())),
-            signature_header=sig,
-            raw_body=body,
-        )
-    assert exc_no_secret.value.status_code == 503

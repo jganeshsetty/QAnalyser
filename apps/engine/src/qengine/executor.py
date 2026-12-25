@@ -542,9 +542,9 @@ def run_execute_job(
             initial_cols = _table_columns(conn, "unified_raw")
             rows_input = _table_count(conn, "unified_raw")
 
-            if settings.storage_mode == "r2" and not settings.pii_hash_salt_secret:
+            if settings.storage_mode == "s3" and not settings.pii_hash_salt_secret:
                 raise RuntimeError(
-                    "PII_HASH_SALT_SECRET must be configured when STORAGE_MODE='r2'"
+                    "PII_HASH_SALT_SECRET must be configured when STORAGE_MODE='s3'"
                 )
             effective_pii_salt = settings.pii_hash_salt_secret or secrets.token_hex(32)
 

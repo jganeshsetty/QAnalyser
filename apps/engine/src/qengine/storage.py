@@ -1,8 +1,9 @@
-"""Unified local/R2 storage backend and out-of-core DuckDB connection bootstrap."""
+"""Unified local/S3 storage backend and out-of-core DuckDB connection bootstrap."""
 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
@@ -97,24 +98,28 @@ class LocalStorageBackend:
         del conn
 
 
-class R2StorageBackend:
-    """Cloudflare R2 S3-compatible storage backend (Standard class only)."""
+class S3StorageBackend:
+    """Amazon S3 storage backend using IAM Role credential chain (no static keys on EC2)."""
 
     def __init__(self, settings: EngineSettings) -> None:
         import boto3
+        from botocore.config import Config
 
-        settings.require_r2_credentials()
-        self.mode = "r2"
-        self.bucket = settings.r2_bucket_name
-        self.endpoint_url = settings.r2_endpoint_url
-        self._access_key_id = settings.r2_access_key_id
-        self._secret_access_key = settings.r2_secret_access_key
-        self._client = boto3.client(
+        settings.require_s3_config()
+        self.mode = "s3"
+        self.bucket = settings.s3_bucket_name
+        self.region = settings.aws_region
+        self.endpoint_url = settings.s3_endpoint_url or None
+        self._session = boto3.Session(region_name=self.region)
+        s3_cfg = Config(
+            signature_version="s3v4",
+            s3={"addressing_style": "path" if self.endpoint_url else "virtual"},
+        )
+        self._client = self._session.client(
             "s3",
+            region_name=self.region,
             endpoint_url=self.endpoint_url,
-            aws_access_key_id=self._access_key_id,
-            aws_secret_access_key=self._secret_access_key,
-            region_name="auto",
+            config=s3_cfg,
         )
 
     def duckdb_uri_for_key(self, object_key: str) -> str:
@@ -139,6 +144,129 @@ class R2StorageBackend:
             ContentType=content_type,
         )
 
+    def head_object(self, object_key: str) -> dict[str, int | str] | None:
+        from botocore.exceptions import ClientError
+
+        clean_key = sanitize_object_key(object_key)
+        try:
+            resp = self._client.head_object(Bucket=self.bucket, Key=clean_key)
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            if code in ("404", "NoSuchKey", "NotFound"):
+                return None
+            raise
+        return {
+            "size": int(resp.get("ContentLength", 0)),
+            "etag": str(resp.get("ETag", "")).strip('"'),
+        }
+
+    def presign_single_put(self, object_key: str, content_type: str, expires_in: int = 3600) -> str:
+        clean_key = sanitize_object_key(object_key)
+        return self._client.generate_presigned_url(
+            "put_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": clean_key,
+                "ContentType": content_type,
+            },
+            ExpiresIn=expires_in,
+        )
+
+    def create_multipart_upload(self, object_key: str, content_type: str) -> str:
+        clean_key = sanitize_object_key(object_key)
+        resp = self._client.create_multipart_upload(
+            Bucket=self.bucket,
+            Key=clean_key,
+            ContentType=content_type,
+        )
+        return str(resp["UploadId"])
+
+    def presign_part_put(
+        self, object_key: str, upload_id: str, part_number: int, expires_in: int = 3600
+    ) -> str:
+        clean_key = sanitize_object_key(object_key)
+        return self._client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": self.bucket,
+                "Key": clean_key,
+                "UploadId": upload_id,
+                "PartNumber": int(part_number),
+            },
+            ExpiresIn=expires_in,
+        )
+
+    def complete_multipart_upload(
+        self, object_key: str, upload_id: str, parts: list[tuple[int, str]]
+    ) -> dict[str, int | str]:
+        clean_key = sanitize_object_key(object_key)
+        payload = [
+            {"PartNumber": int(pnum), "ETag": f'"{etag.strip().strip(chr(34))}"'}
+            for pnum, etag in sorted(parts, key=lambda item: item[0])
+        ]
+        resp = self._client.complete_multipart_upload(
+            Bucket=self.bucket,
+            Key=clean_key,
+            UploadId=upload_id,
+            MultipartUpload={"Parts": payload},
+        )
+        head = self.head_object(clean_key)
+        etag = str(resp.get("ETag", "")).strip('"') or (str(head["etag"]) if head else "")
+        size = int(head["size"]) if head else 0
+        return {"size": size, "etag": etag}
+
+    def abort_multipart_upload(self, object_key: str, upload_id: str) -> None:
+        clean_key = sanitize_object_key(object_key)
+        self._client.abort_multipart_upload(
+            Bucket=self.bucket,
+            Key=clean_key,
+            UploadId=upload_id,
+        )
+
+    def presign_get_download(
+        self, object_key: str, file_name: str, content_type: str, expires_in: int = 900
+    ) -> str:
+        clean_key = sanitize_object_key(object_key)
+        safe_name = re.sub(r"[^A-Za-z0-9._\- ]", "_", file_name)[:180] or "download"
+        return self._client.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": self.bucket,
+                "Key": clean_key,
+                "ResponseContentType": content_type,
+                "ResponseContentDisposition": f'attachment; filename="{safe_name}"',
+            },
+            ExpiresIn=expires_in,
+        )
+
+    def delete_prefix(self, prefix: str) -> int:
+        clean_prefix = sanitize_object_key(prefix.rstrip("/")) + "/"
+        deleted = 0
+        paginator = self._client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=clean_prefix):
+            objs = [{"Key": obj["Key"]} for obj in page.get("Contents", [])]
+            if not objs:
+                continue
+            for idx in range(0, len(objs), 1000):
+                batch = objs[idx : idx + 1000]
+                self._client.delete_objects(Bucket=self.bucket, Delete={"Objects": batch})
+                deleted += len(batch)
+        return deleted
+
+    def abort_incomplete_multiparts_for_prefix(self, prefix: str) -> int:
+        clean_prefix = sanitize_object_key(prefix.rstrip("/")) + "/"
+        aborted = 0
+        paginator = self._client.get_paginator("list_multipart_uploads")
+        for page in paginator.paginate(Bucket=self.bucket, Prefix=clean_prefix):
+            for upload in page.get("Uploads", []):
+                self._client.abort_multipart_upload(
+                    Bucket=self.bucket,
+                    Key=upload["Key"],
+                    UploadId=upload["UploadId"],
+                )
+                aborted += 1
+        return aborted
+
     def configure_duckdb(self, conn: duckdb.DuckDBPyConnection) -> None:
         try:
             conn.execute("LOAD httpfs")
@@ -146,28 +274,36 @@ class R2StorageBackend:
             conn.execute("INSTALL httpfs")
             conn.execute("LOAD httpfs")
 
-        parsed = urlparse(self.endpoint_url)
-        endpoint_host = parsed.netloc or parsed.path.strip("/")
-        use_ssl = parsed.scheme.lower() != "http"
-        ssl_sql = "true" if use_ssl else "false"
+        creds = self._session.get_credentials()
+        if creds is None:
+            raise RuntimeError("No AWS credentials available from IAM role or environment")
+        frozen = creds.get_frozen_credentials()
 
-        conn.execute(
-            "CREATE OR REPLACE SECRET r2_secret ("
-            "TYPE S3, "
-            f"KEY_ID {quote_sql_literal(self._access_key_id)}, "
-            f"SECRET {quote_sql_literal(self._secret_access_key)}, "
-            f"ENDPOINT {quote_sql_literal(endpoint_host)}, "
-            "REGION 'auto', "
-            "URL_STYLE 'path', "
-            f"USE_SSL {ssl_sql}"
-            ")"
-        )
+        parts = [
+            "TYPE S3",
+            f"KEY_ID {quote_sql_literal(frozen.access_key)}",
+            f"SECRET {quote_sql_literal(frozen.secret_key)}",
+            f"REGION {quote_sql_literal(self.region)}",
+        ]
+        if frozen.token:
+            parts.append(f"SESSION_TOKEN {quote_sql_literal(frozen.token)}")
+        if self.endpoint_url:
+            parsed = urlparse(self.endpoint_url)
+            endpoint_host = parsed.netloc or parsed.path.strip("/")
+            ssl_sql = "true" if parsed.scheme.lower() != "http" else "false"
+            parts.append(f"ENDPOINT {quote_sql_literal(endpoint_host)}")
+            parts.append("URL_STYLE 'path'")
+            parts.append(f"USE_SSL {ssl_sql}")
+        else:
+            parts.append("URL_STYLE 'vhost'")
+
+        conn.execute(f"CREATE OR REPLACE SECRET s3_secret ({', '.join(parts)})")
 
 
 def build_storage_backend(settings: EngineSettings) -> StorageBackend:
     """Instantiate the configured storage backend."""
-    if settings.storage_mode == "r2":
-        return R2StorageBackend(settings)
+    if settings.storage_mode == "s3":
+        return S3StorageBackend(settings)
     return LocalStorageBackend(Path(settings.local_storage_dir))
 
 
@@ -239,7 +375,7 @@ class DuckDBSession:
         self.conn = duckdb.connect(database=":memory:")
         self._spill_detected = False
 
-        # Configure bounded out-of-core execution for Oracle ARM64 (12 GB RAM, 120 GB SSD spill).
+        # Configure bounded out-of-core execution for AWS EC2 t4g.micro (1 GiB RAM + swap, 20 GB gp3).
         self.conn.execute(f"SET memory_limit = {quote_sql_literal(settings.duckdb_memory_limit)}")
         self.conn.execute(f"SET temp_directory = {quote_sql_literal(self.temp_dir.as_posix())}")
         self.conn.execute(

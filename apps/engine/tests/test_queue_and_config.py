@@ -1,4 +1,4 @@
-"""Tests for Oracle Cloud ARM64 DuckDB defaults, Concurrency-1 queue, spill cleanup, and /health."""
+"""Tests for AWS EC2 t4g.micro DuckDB defaults, Concurrency-1 queue, spill cleanup, and /health."""
 
 from __future__ import annotations
 
@@ -9,13 +9,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from qengine.aws_api import create_aws_app
 from qengine.config import EngineSettings
 from qengine.queue import EngineJobQueue
-from qengine.server import create_app
 from qengine.storage import DuckDBSession, LocalStorageBackend
 
 
-def test_oracle_arm64_defaults_from_env(monkeypatch) -> None:
+def test_aws_t4g_micro_defaults_from_env(monkeypatch) -> None:
     for var in (
         "DUCKDB_MEMORY_LIMIT",
         "DUCKDB_THREADS",
@@ -27,9 +27,9 @@ def test_oracle_arm64_defaults_from_env(monkeypatch) -> None:
         monkeypatch.delenv(var, raising=False)
 
     cfg = EngineSettings.from_env()
-    assert cfg.duckdb_memory_limit == "8GB"
+    assert cfg.duckdb_memory_limit == "512MB"
     assert cfg.duckdb_threads == 2
-    assert cfg.duckdb_max_temp_dir_size == "110GB"
+    assert cfg.duckdb_max_temp_dir_size == "12GB"
     assert cfg.max_concurrent_jobs == 1
     assert cfg.max_object_expiry_hours == 12
     assert cfg.duckdb_temp_dir.lower().endswith("spill")
@@ -140,14 +140,15 @@ def test_health_endpoint_reports_queue_and_spill_disk(tmp_path: Path) -> None:
     spill_root = tmp_path / "spill"
     settings = EngineSettings(
         storage_mode="local",
-        duckdb_memory_limit="8GB",
+        local_storage_dir=str(tmp_path / "store"),
+        sqlite_db_path=str(tmp_path / "qanalysis.db"),
+        duckdb_memory_limit="512MB",
         duckdb_temp_dir=str(spill_root),
-        duckdb_max_temp_dir_size="110GB",
+        duckdb_max_temp_dir_size="12GB",
         duckdb_threads=2,
         max_concurrent_jobs=1,
-        worker_shared_secret="s" * 32,
     )
-    app = create_app(settings)
+    app = create_aws_app(settings)
     with TestClient(app) as client:
         resp = client.get("/health")
         assert resp.status_code == 200
@@ -156,8 +157,8 @@ def test_health_endpoint_reports_queue_and_spill_disk(tmp_path: Path) -> None:
         assert body["activeJobs"] == 0
         assert body["queuedJobs"] == 0
         assert body["maxConcurrentJobs"] == 1
-        assert body["memoryLimit"] == "8GB"
-        assert body["maxTempDirSize"] == "110GB"
+        assert body["memoryLimit"] == "512MB"
+        assert body["maxTempDirSize"] == "12GB"
         assert body["spillDisk"]["totalBytes"] > 0
         assert body["spillDisk"]["freeBytes"] > 0
         assert body["spillDisk"]["freeGb"] >= 0

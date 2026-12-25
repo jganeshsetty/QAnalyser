@@ -1,30 +1,34 @@
-# Oracle Cloud Always Free Ampere A1 VM (Linux ARM64, 2 OCPUs, 12 GB RAM, 120 GB SSD spill at /mnt/spill)
-# Port 8000 is intentionally kept internal to the Docker bridge network; Caddy terminates Let's Encrypt HTTPS.
+# 100% AWS deployment (EC2 t4g.micro ARM64, 2 vCPU, 1 GiB RAM + 2 GB swap, 20 GB gp3 EBS).
+# Runs the unified QAnalysis FastAPI API + SQLite WAL metadata DB + S3 storage + Concurrency-1 DuckDB queue.
+# Port 8000 stays internal to the Docker network; Caddy terminates Let's Encrypt HTTPS.
 
 services:
   engine:
     build:
       context: ../../apps/engine
       dockerfile: Dockerfile
-    image: qanalysis-engine:arm64
-    container_name: qanalysis-engine
+    image: qanalysis-aws-engine:arm64
+    container_name: qanalysis-aws-engine
     platform: linux/arm64
     restart: unless-stopped
+    command: ["uvicorn", "qengine.aws_api:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
     env_file:
-      - .env.oracle
+      - .env.aws
     environment:
-      DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-8GB}
+      DUCKDB_MEMORY_LIMIT: ${DUCKDB_MEMORY_LIMIT:-512MB}
       DUCKDB_THREADS: ${DUCKDB_THREADS:-2}
       DUCKDB_TEMP_DIR: ${DUCKDB_TEMP_DIR:-/tmp/spill}
-      DUCKDB_MAX_TEMP_DIR_SIZE: ${DUCKDB_MAX_TEMP_DIR_SIZE:-110GB}
+      DUCKDB_MAX_TEMP_DIR_SIZE: ${DUCKDB_MAX_TEMP_DIR_SIZE:-12GB}
+      SQLITE_DB_PATH: ${SQLITE_DB_PATH:-/var/lib/qanalysis-data/qanalysis.db}
       MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-1}
       MAX_OBJECT_EXPIRY_HOURS: ${MAX_OBJECT_EXPIRY_HOURS:-12}
       TMPDIR: /tmp/spill
-    mem_limit: 10g
-    memswap_limit: 10g
+    mem_limit: 768m
+    memswap_limit: 2560m
     cpus: "2.0"
     volumes:
-      - /mnt/spill:/tmp/spill
+      - /var/lib/qanalysis-spill:/tmp/spill
+      - /var/lib/qanalysis-data:/var/lib/qanalysis-data
     expose:
       - "8000"
     healthcheck:
@@ -38,7 +42,7 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
-      start_period: 20s
+      start_period: 25s
     logging:
       driver: json-file
       options:

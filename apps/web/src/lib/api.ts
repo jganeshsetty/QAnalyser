@@ -24,7 +24,7 @@ export interface StoredJobCredential {
 export interface HealthResponse {
   status: string;
   environment: string;
-  storageMode: "r2" | "local_dev";
+  storageMode: "s3" | "local_dev";
   llmProvider: string;
   engineConfigured: boolean;
   freeTierPolicy: {
@@ -36,9 +36,9 @@ export interface HealthResponse {
 }
 
 /**
- * Resolve the configured Cloudflare Edge API base URL.
- * - Production on Vercel: set VITE_API_BASE_URL=https://qanalysis-edge.<sub >.workers.dev
- * - Local dev (unset): returns "" so Vite proxies /api/* to http://127.0.0.1:8787 cleanly.
+ * Resolve the configured QAnalysis AWS API base URL.
+ * - Production on AWS Amplify: set VITE_API_BASE_URL=https://<ELASTIC_IP>.sslip.io
+ * - Local dev (unset): returns "" so Vite proxies /api/* to http://127.0.0.1:8000 cleanly.
  */
 export function resolveApiBaseUrl(explicitBase?: string): string {
   const raw =
@@ -154,9 +154,9 @@ export function getStoredToken(jobId: string): string | null {
 }
 
 /**
- * Determine if an upload/download URL targets our own local_dev edge sink (either
+ * Determine if an upload/download URL targets our own local_dev API sink (either
  * the current page origin or the explicitly configured VITE_API_BASE_URL origin).
- * Authorization headers MUST NEVER be attached to cross-origin presigned R2 URLs.
+ * Authorization headers MUST NEVER be attached to cross-origin presigned S3 URLs.
  */
 export function isLocalDevJobUrl(
   url: string,
