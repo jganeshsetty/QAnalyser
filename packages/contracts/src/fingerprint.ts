@@ -28,34 +28,68 @@ export const PiiSignalSchema = z
   .strict();
 export type PiiSignal = z.infer<typeof PiiSignalSchema>;
 
+export const DisguisedNullTokenSchema = z.enum([
+  "",
+  " ",
+  "N/A",
+  "n/a",
+  "N/a",
+  "NA",
+  "na",
+  "N.A.",
+  "n.a.",
+  "NULL",
+  "null",
+  "Null",
+  "None",
+  "none",
+  "NONE",
+  "NaN",
+  "nan",
+  "NAN",
+  "-",
+  "--",
+  "?",
+  "unknown",
+  "Unknown",
+  "UNKNOWN",
+  "TBD",
+  "tbd",
+  "nil",
+  "ERROR",
+  "error",
+  "Error",
+  "#N/A",
+  "#n/a",
+  "#VALUE!",
+  "#REF!",
+  "#DIV/0!",
+  "#NAME?",
+  "MISSING",
+  "missing",
+  "Missing",
+  "undefined",
+  "UNDEFINED",
+  "not available",
+  "NOT AVAILABLE",
+]);
+
 export const DisguisedNullCountSchema = z
   .object({
-    token: z.enum([
-      "",
-      " ",
-      "N/A",
-      "n/a",
-      "NA",
-      "na",
-      "NULL",
-      "null",
-      "Null",
-      "None",
-      "none",
-      "NaN",
-      "nan",
-      "-",
-      "--",
-      "?",
-      "unknown",
-      "UNKNOWN",
-      "TBD",
-      "nil",
-    ]),
+    token: DisguisedNullTokenSchema,
     count: z.number().int().nonnegative(),
   })
   .strict();
 export type DisguisedNullCount = z.infer<typeof DisguisedNullCountSchema>;
+
+export const HistogramBinSchema = z
+  .object({
+    lower: z.number().finite(),
+    upper: z.number().finite(),
+    count: z.number().int().nonnegative(),
+  })
+  .strict();
+export type HistogramBin = z.infer<typeof HistogramBinSchema>;
 
 export const NumericStatsSchema = z
   .object({
@@ -93,6 +127,12 @@ export const ColumnProfileSchema = z
     minLength: z.number().int().nonnegative().nullable(),
     maxLength: z.number().int().nonnegative().nullable(),
     numericStats: NumericStatsSchema.nullable(),
+    histogramBins: z.array(HistogramBinSchema).max(10).default([]),
+    domainInvalidCount: z.number().int().nonnegative().default(0),
+    clusterableVariantCount: z.number().int().nonnegative().default(0),
+    dominantValueShare: z.number().min(0).max(1).nullable().default(null),
+    isKeyCandidate: z.boolean().default(false),
+    isEmptyOrJunk: z.boolean().default(false),
     piiSignals: z.array(PiiSignalSchema).max(7),
     riskLevel: z.enum(["low", "medium", "high", "critical"]),
     riskReasons: z.array(z.string().max(160)).max(6),
@@ -135,6 +175,7 @@ export const DatasetFingerprintSchema = z
     unifiedColumnCount: z.number().int().nonnegative(),
     totalFiles: z.number().int().positive(),
     totalBytes: z.number().int().nonnegative(),
+    emptyRowCount: z.number().int().nonnegative().default(0),
     exactDuplicateRowCount: z.number().int().nonnegative(),
     exactDuplicateRate: z.number().min(0).max(1),
     qualityScoreBefore: z.number().min(0).max(100),
@@ -144,11 +185,13 @@ export const DatasetFingerprintSchema = z
     schemaDrift: z.array(SchemaDriftEventSchema).max(64),
     fileSummaries: z.array(FileSummaryStatsSchema).max(200),
     columns: z.array(ColumnProfileSchema).max(256),
-    privacyGuarantee: z.object({
-      containsRawRows: z.literal(false),
-      containsSampleValues: z.literal(false),
-      containsPiiLiterals: z.literal(false),
-    }).strict(),
+    privacyGuarantee: z
+      .object({
+        containsRawRows: z.literal(false),
+        containsSampleValues: z.literal(false),
+        containsPiiLiterals: z.literal(false),
+      })
+      .strict(),
   })
   .strict();
 export type DatasetFingerprint = z.infer<typeof DatasetFingerprintSchema>;

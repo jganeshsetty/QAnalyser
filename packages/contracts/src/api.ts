@@ -112,7 +112,7 @@ export const JobDetailResponseSchema = z.object({
 export type JobDetailResponse = z.infer<typeof JobDetailResponseSchema>;
 
 export const ApproveRecipeRequestSchema = z.object({
-  rules: z.array(CleaningRuleSchema).max(120),
+  rules: z.array(CleaningRuleSchema).max(200),
 });
 export type ApproveRecipeRequest = z.infer<typeof ApproveRecipeRequestSchema>;
 
@@ -129,6 +129,10 @@ export const DownloadUrlsResponseSchema = z.object({
       downloadUrl: z.string().url(),
     }),
   ),
+  csvDownloadUrl: z.string().url().nullable().optional(),
+  csvFileName: z.string().min(1).nullable().optional(),
+  bundleDownloadUrl: z.string().url().nullable().optional(),
+  bundleFileName: z.string().min(1).nullable().optional(),
   auditReportUrl: z.string().url(),
 });
 export type DownloadUrlsResponse = z.infer<typeof DownloadUrlsResponseSchema>;

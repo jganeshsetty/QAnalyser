@@ -139,11 +139,21 @@ def test_aws_api_full_lifecycle_review_and_download(tmp_path: Path) -> None:
         assert completed["audit"]["execution"]["rawRowsSentToLlm"] == 0
         assert len(completed["audit"]["lineage"]["lineageChainSha256"]) == 64
 
-        # Download URLs + artifact retrieval
+        # Download URLs + artifact retrieval (Parquet, CSV, ZIP bundle, Audit JSON)
         dl_resp = client.get(f"/api/jobs/{job_id}/downloads", headers=headers)
         assert dl_resp.status_code == 200, dl_resp.text
         dl_data = dl_resp.json()
         assert len(dl_data["parquetFiles"]) >= 1
+        assert dl_data["csvDownloadUrl"] is not None
+        assert dl_data["bundleDownloadUrl"] is not None
+        csv_url = dl_data["csvDownloadUrl"].replace("http://testserver", "")
+        csv_resp = client.get(csv_url, headers=headers)
+        assert csv_resp.status_code == 200
+        assert "text/csv" in csv_resp.headers.get("content-type", "")
+        bundle_url = dl_data["bundleDownloadUrl"].replace("http://testserver", "")
+        bundle_resp = client.get(bundle_url, headers=headers)
+        assert bundle_resp.status_code == 200
+        assert "application/zip" in bundle_resp.headers.get("content-type", "")
         report_url = dl_data["auditReportUrl"].replace("http://testserver", "")
         report_resp = client.get(report_url, headers=headers)
         assert report_resp.status_code == 200

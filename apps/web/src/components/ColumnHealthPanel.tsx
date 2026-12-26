@@ -184,6 +184,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
               <p className="text-xs text-ink-muted tabular-nums">
                 {formatCount(fingerprint.unifiedRowCount)} unified rows ·{" "}
                 {formatCount(fingerprint.unifiedColumnCount)} columns ·{" "}
+                {formatCount(fingerprint.emptyRowCount ?? 0)} blank rows ·{" "}
                 {formatCount(fingerprint.exactDuplicateRowCount)} exact duplicates (
                 {formatPercent(fingerprint.exactDuplicateRate)})
               </p>
@@ -299,20 +300,45 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                           </button>
                         </td>
                         <td className="px-3 py-2.5">
-                          <button
-                            type="button"
-                            onClick={() => toggleExpand(col.name)}
-                            className="text-left group"
-                          >
-                            <span className="font-mono text-xs font-medium text-ink group-hover:text-accent-text">
-                              {col.name}
-                            </span>
-                            {col.presentInFiles < col.totalFiles && (
-                              <span className="ml-2 text-[11px] text-warning-text tabular-nums">
-                                {col.presentInFiles}/{col.totalFiles} files
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => toggleExpand(col.name)}
+                              className="text-left group"
+                            >
+                              <span className="font-mono text-xs font-medium text-ink group-hover:text-accent-text">
+                                {col.name}
                               </span>
+                              {col.presentInFiles < col.totalFiles && (
+                                <span className="ml-2 text-[11px] text-warning-text tabular-nums">
+                                  {col.presentInFiles}/{col.totalFiles} files
+                                </span>
+                              )}
+                            </button>
+                            {col.isKeyCandidate && (
+                              <Badge variant="accent">PK</Badge>
                             )}
-                          </button>
+                            {col.isEmptyOrJunk && (
+                              <Badge variant="warning">Junk</Badge>
+                            )}
+                            {(col.domainInvalidCount ?? 0) > 0 && (
+                              <Badge variant="danger">
+                                {formatCount(col.domainInvalidCount)} invalid
+                              </Badge>
+                            )}
+                            {(col.clusterableVariantCount ?? 0) > 0 && (
+                              <Badge variant="warning">
+                                {formatCount(col.clusterableVariantCount)} variants
+                              </Badge>
+                            )}
+                            {col.dominantValueShare !== null &&
+                              col.dominantValueShare !== undefined &&
+                              col.dominantValueShare >= 0.85 && (
+                                <Badge variant="warning">
+                                  Bias {formatPercent(col.dominantValueShare)}
+                                </Badge>
+                              )}
+                          </div>
                         </td>
                         <td className="px-3 py-2.5 font-mono text-xs text-ink-muted">
                           {col.inferredType}
@@ -393,6 +419,28 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                     {col.minLength !== null && col.maxLength !== null
                                       ? `${col.minLength} – ${col.maxLength}`
                                       : "—"}
+                                  </dd>
+                                  <dt>Domain-invalid values</dt>
+                                  <dd className={cn("text-right tabular-nums", (col.domainInvalidCount ?? 0) > 0 ? "text-danger-text font-medium" : "text-ink")}>
+                                    {formatCount(col.domainInvalidCount ?? 0)}
+                                  </dd>
+                                  <dt>Clusterable typo variants</dt>
+                                  <dd className={cn("text-right tabular-nums", (col.clusterableVariantCount ?? 0) > 0 ? "text-warning-text font-medium" : "text-ink")}>
+                                    {formatCount(col.clusterableVariantCount ?? 0)}
+                                  </dd>
+                                  <dt>Dominant value share</dt>
+                                  <dd className={cn("text-right tabular-nums", (col.dominantValueShare ?? 0) >= 0.85 ? "text-warning-text font-medium" : "text-ink")}>
+                                    {col.dominantValueShare !== null && col.dominantValueShare !== undefined
+                                      ? formatPercent(col.dominantValueShare)
+                                      : "—"}
+                                  </dd>
+                                  <dt>Key / junk flags</dt>
+                                  <dd className="text-right text-ink">
+                                    {col.isKeyCandidate
+                                      ? "PK candidate"
+                                      : col.isEmptyOrJunk
+                                        ? "Empty / junk"
+                                        : "Standard"}
                                   </dd>
                                 </dl>
                                 {col.riskReasons.length > 0 && (
@@ -481,6 +529,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                   Distribution &amp; outliers
                                 </p>
                                 {col.numericStats ? (
+                                  <>
                                   <dl className="grid grid-cols-2 gap-y-1.5 text-ink-muted tabular-nums">
                                     <dt>min</dt>
                                     <dd className="text-right text-ink">
@@ -514,6 +563,45 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                       ({formatPercent(col.numericStats.iqrOutlierRate)})
                                     </dd>
                                   </dl>
+                                  {col.histogramBins && col.histogramBins.length > 0 && (
+                                    <div className="pt-2 space-y-1.5">
+                                      <p className="text-[11px] text-ink-muted">
+                                        Value distribution (count-only bins)
+                                      </p>
+                                      {(() => {
+                                        const bins = col.histogramBins;
+                                        const maxBinCount = Math.max(...bins.map((b) => b.count), 1);
+                                        return (
+                                          <svg
+                                            viewBox={`0 0 ${bins.length * 16} 40`}
+                                            role="img"
+                                            aria-label={`Histogram of ${col.name} across ${bins.length} bins`}
+                                            className="h-12 w-full rounded-md border border-border/60 bg-surface-solid/60 p-1"
+                                          >
+                                            {bins.map((bin, idx) => {
+                                              const barH = Math.max(2, (bin.count / maxBinCount) * 32);
+                                              return (
+                                                <rect
+                                                  key={idx}
+                                                  x={idx * 16 + 2}
+                                                  y={36 - barH}
+                                                  width={12}
+                                                  height={barH}
+                                                  rx={2}
+                                                  className="fill-accent/80"
+                                                >
+                                                  <title>
+                                                    {`${formatNumberCompact(bin.lower)} – ${formatNumberCompact(bin.upper)}: ${formatCount(bin.count)} rows`}
+                                                  </title>
+                                                </rect>
+                                              );
+                                            })}
+                                          </svg>
+                                        );
+                                      })()}
+                                    </div>
+                                  )}
+                                  </>
                                 ) : (
                                   <p className="text-ink-muted">
                                     Non-numeric column; quantile statistics not applicable.

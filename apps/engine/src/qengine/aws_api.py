@@ -223,7 +223,7 @@ class AbortUploadBody(_StrictApiModel):
 
 
 class ApproveRecipeBody(_StrictApiModel):
-    rules: list[CleaningRule] = Field(max_length=120)
+    rules: list[CleaningRule] = Field(max_length=200)
 
 
 def _error(status: int, code: str, message: str) -> HTTPException:
@@ -231,17 +231,45 @@ def _error(status: int, code: str, message: str) -> HTTPException:
 
 
 def _validate_recipe_columns(recipe: CleaningRecipe, fp: DatasetFingerprint) -> list[str]:
-    known = {c.name for c in fp.columns}
+    live_cols = {c.name for c in fp.columns}
     errs: list[str] = []
     for rule in recipe.rules:
+        if rule.op == "rename_column":
+            if rule.column not in live_cols:
+                errs.append(f"Rule '{rule.id}' references unknown column '{rule.column}'")
+            elif rule.enabled:
+                live_cols.discard(rule.column)
+                live_cols.add(rule.new_name)
+            continue
+        if rule.op == "drop_column":
+            if rule.column not in live_cols:
+                errs.append(f"Rule '{rule.id}' references unknown column '{rule.column}'")
+            elif rule.enabled:
+                live_cols.discard(rule.column)
+            continue
         col = getattr(rule, "column", None)
-        if col and col not in known:
+        if col and col not in live_cols:
             errs.append(f"Rule '{rule.id}' references unknown column '{col}'")
+        group_by = getattr(rule, "group_by", None)
+        if group_by and group_by not in live_cols:
+            errs.append(f"Rule '{rule.id}' references unknown groupBy column '{group_by}'")
         cols = getattr(rule, "columns", None)
         if isinstance(cols, list):
             for c_name in cols:
-                if c_name not in known:
+                if c_name not in live_cols:
                     errs.append(f"Rule '{rule.id}' references unknown column '{c_name}'")
+        keys = getattr(rule, "keys", None)
+        if isinstance(keys, list):
+            for k_name in keys:
+                if k_name not in live_cols:
+                    errs.append(f"Rule '{rule.id}' references unknown key '{k_name}'")
+        order_by = getattr(rule, "order_by", None)
+        if order_by and order_by not in live_cols:
+            errs.append(f"Rule '{rule.id}' references unknown orderBy column '{order_by}'")
+        if rule.enabled and rule.op == "scale_numeric":
+            live_cols.add(f"{rule.column}_scaled")
+        elif rule.enabled and rule.op == "bin_numeric":
+            live_cols.add(f"{rule.column}_bin")
     return errs
 
 
@@ -1064,6 +1092,9 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         if not _is_within_prefix(report_key, f"artifacts/{job_id}/"):
             raise _error(500, "INVALID_ARTIFACT_KEY", "Audit report object key is invalid")
         parquet_files = json.loads(audit_row["parquet_manifest_json"])
+        audit_obj = json.loads(audit_row["audit_json"])
+        csv_file = audit_obj.get("csvFile")
+        bundle_file = audit_obj.get("bundleFile")
         origin = str(request.base_url).rstrip("/")
 
         if cfg.storage_mode == "local":
@@ -1078,10 +1109,24 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                         "downloadUrl": f"{origin}/api/jobs/{job_id}/downloads/local/{_encode_key_b64(obj_key)}",
                     }
                 )
+            csv_url = None
+            csv_name = None
+            if isinstance(csv_file, dict) and _is_within_prefix(str(csv_file.get("objectKey", "")), f"clean/{job_id}/"):
+                csv_url = f"{origin}/api/jobs/{job_id}/downloads/local/{_encode_key_b64(str(csv_file['objectKey']))}"
+                csv_name = str(csv_file.get("fileName") or "cleaned.csv")
+            bundle_url = None
+            bundle_name = None
+            if isinstance(bundle_file, dict) and _is_within_prefix(str(bundle_file.get("objectKey", "")), f"artifacts/{job_id}/"):
+                bundle_url = f"{origin}/api/jobs/{job_id}/downloads/local/{_encode_key_b64(str(bundle_file['objectKey']))}"
+                bundle_name = str(bundle_file.get("fileName") or "cleaned-bundle.zip")
             return {
                 "jobId": job_id,
                 "expiresInSeconds": DOWNLOAD_URL_TTL_SECONDS,
                 "parquetFiles": mapped,
+                "csvDownloadUrl": csv_url,
+                "csvFileName": csv_name,
+                "bundleDownloadUrl": bundle_url,
+                "bundleFileName": bundle_name,
                 "auditReportUrl": f"{origin}/api/jobs/{job_id}/downloads/local/{_encode_key_b64(report_key)}",
             }
 
@@ -1099,11 +1144,29 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                     ),
                 }
             )
+        csv_url = None
+        csv_name = None
+        if isinstance(csv_file, dict) and _is_within_prefix(str(csv_file.get("objectKey", "")), f"clean/{job_id}/"):
+            csv_name = str(csv_file.get("fileName") or "cleaned.csv")
+            csv_url = storage.presign_get_download(
+                str(csv_file["objectKey"]), csv_name, "text/csv; charset=utf-8", DOWNLOAD_URL_TTL_SECONDS
+            )
+        bundle_url = None
+        bundle_name = None
+        if isinstance(bundle_file, dict) and _is_within_prefix(str(bundle_file.get("objectKey", "")), f"artifacts/{job_id}/"):
+            bundle_name = str(bundle_file.get("fileName") or "cleaned-bundle.zip")
+            bundle_url = storage.presign_get_download(
+                str(bundle_file["objectKey"]), bundle_name, "application/zip", DOWNLOAD_URL_TTL_SECONDS
+            )
         report_name = report_key.rsplit("/", 1)[-1] or "audit-report.json"
         return {
             "jobId": job_id,
             "expiresInSeconds": DOWNLOAD_URL_TTL_SECONDS,
             "parquetFiles": mapped,
+            "csvDownloadUrl": csv_url,
+            "csvFileName": csv_name,
+            "bundleDownloadUrl": bundle_url,
+            "bundleFileName": bundle_name,
             "auditReportUrl": storage.presign_get_download(
                 report_key, report_name, "application/json", DOWNLOAD_URL_TTL_SECONDS
             ),
@@ -1123,18 +1186,28 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         if not audit_row:
             raise _error(404, "AUDIT_NOT_FOUND", "Audit record not found")
         parquet_files = json.loads(audit_row["parquet_manifest_json"])
+        audit_obj = json.loads(audit_row["audit_json"])
         valid_keys = {str(pf["objectKey"]) for pf in parquet_files} | {str(audit_row["report_object_key"])}
+        csv_file = audit_obj.get("csvFile")
+        bundle_file = audit_obj.get("bundleFile")
+        if isinstance(csv_file, dict) and csv_file.get("objectKey"):
+            valid_keys.add(str(csv_file["objectKey"]))
+        if isinstance(bundle_file, dict) and bundle_file.get("objectKey"):
+            valid_keys.add(str(bundle_file["objectKey"]))
         if key not in valid_keys:
             raise _error(404, "ARTIFACT_NOT_FOUND", "Artifact not registered for this job")
         assert isinstance(storage, LocalStorageBackend)
         path = storage.resolve_path(key)
         if not path.is_file():
             raise _error(404, "OBJECT_NOT_FOUND", "Artifact file missing")
-        media_type = (
-            "application/json"
-            if key == str(audit_row["report_object_key"])
-            else "application/vnd.apache.parquet"
-        )
+        if key == str(audit_row["report_object_key"]):
+            media_type = "application/json"
+        elif path.suffix.lower() == ".csv":
+            media_type = "text/csv"
+        elif path.suffix.lower() == ".zip":
+            media_type = "application/zip"
+        else:
+            media_type = "application/vnd.apache.parquet"
         return FileResponse(path=str(path), media_type=media_type, filename=path.name)
 
     return app

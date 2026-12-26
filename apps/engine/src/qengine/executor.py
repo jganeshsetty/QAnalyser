@@ -1,26 +1,31 @@
-"""Pass 3 & 4 executor: unified ingestion, compiled SQL execution, Zstd Parquet export, and gates."""
+"""Pass 3-5 executor: unified ingestion, 5-phase SQL execution, Parquet+CSV+ZIP export, and gates."""
 
 from __future__ import annotations
 
 import math
+import re
 import secrets
 import shutil
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 import duckdb
 
-from qengine.compiler import CompiledStep, compile_recipe, quote_ident
+from qengine.compiler import CompiledStep, compile_recipe, quote_ident, quote_raw_ident
 from qengine.config import EngineSettings
 from qengine.lineage import build_audit_report, canonical_json_bytes, sha256_file_streaming
 from qengine.models import (
     AppliedRuleAudit,
     AuditMetrics,
+    BundleArtifactFile,
     CleaningRecipe,
+    ColumnDiffSummary,
     ComplianceAuditReport,
+    CsvArtifactFile,
     DatasetFingerprint,
     InputManifestFile,
     OutputArtifactFile,
@@ -29,7 +34,10 @@ from qengine.models import (
 )
 from qengine.pii import PII_PATTERNS
 from qengine.profiler import (
+    DATE_PATTERNS,
+    TIMESTAMP_PATTERNS,
     build_unified_raw_view,
+    normalized_text_expr,
     profile_unified_table,
     run_pass1_profile,
     safe_double_expr,
@@ -42,6 +50,9 @@ from qengine.storage import (
 )
 
 SHARD_ROW_THRESHOLD = 2_000_000
+MAX_CSV_EXPORT_ROWS = 500_000
+MAX_CSV_PARQUET_BYTES = 30 * 1024 * 1024  # 30 MiB Parquet safety cap for t4g.micro disk
+MAX_BUNDLE_INPUT_BYTES = 150 * 1024 * 1024  # 150 MiB total payload cap for ZIP streaming
 ProgressFn = Callable[[int, str, str], None]
 
 
@@ -50,6 +61,8 @@ class ExecuteResult:
     audit: ComplianceAuditReport
     report_object_key: str
     output_paths: list[Path]
+    csv_path: Path | None
+    bundle_path: Path | None
     report_path: Path | None
 
 
@@ -70,6 +83,24 @@ def _column_is_numeric(conn: duckdb.DuckDBPyConnection, table_name: str, col_nam
     return False
 
 
+def _column_is_date(conn: duckdb.DuckDBPyConnection, table_name: str, col_name: str) -> bool:
+    for name, dtype, *_ in conn.execute(f"DESCRIBE SELECT * FROM {table_name}").fetchall():
+        if str(name) == col_name:
+            upper = str(dtype).upper()
+            return "DATE" in upper or "TIMESTAMP" in upper
+    return False
+
+
+def _slugify_value(val: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "_", val.strip().lower()).strip("_")[:32]
+    return slug or "other"
+
+
+def _dataset_slug(name: str) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:48]
+    return slug or "dataset"
+
+
 def _execute_step(
     conn: duckdb.DuckDBPyConnection,
     step: CompiledStep,
@@ -83,6 +114,17 @@ def _execute_step(
     """
     rule = step.rule
     cols = _table_columns(conn, prev_table)
+
+    if step.kind == "drop_empty_rows":
+        conds = [
+            f"({quote_raw_ident(c)} IS NOT NULL AND {normalized_text_expr(quote_raw_ident(c))} <> '')"
+            for c in cols
+        ]
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table} WHERE {' OR '.join(conds)}"
+        )
+        curr_rows = _table_count(conn, next_table)
+        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
 
     if step.kind == "select_transform":
         assert step.target_column is not None and step.select_expr_sql is not None
@@ -106,7 +148,7 @@ def _execute_step(
         non_null_changed = int(diff_row[1] or 0) if diff_row else 0
 
         select_list = [
-            f"({step.select_expr_sql}) AS {quote_ident(c)}" if c == step.target_column else quote_ident(c)
+            f"({step.select_expr_sql}) AS {quote_ident(c)}" if c == step.target_column else quote_raw_ident(c)
             for c in cols
         ]
         conn.execute(
@@ -127,7 +169,7 @@ def _execute_step(
 
     if step.kind == "drop_column":
         assert step.target_column is not None
-        keep_cols = [quote_ident(c) for c in cols if c != step.target_column]
+        keep_cols = [quote_raw_ident(c) for c in cols if c != step.target_column]
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(keep_cols)} FROM {prev_table}"
         )
@@ -136,13 +178,98 @@ def _execute_step(
     if step.kind == "rename_column":
         assert step.target_column is not None and step.new_name is not None
         select_list = [
-            f"{quote_ident(c)} AS {quote_ident(step.new_name)}" if c == step.target_column else quote_ident(c)
+            f"{quote_raw_ident(c)} AS {quote_ident(step.new_name)}" if c == step.target_column else quote_raw_ident(c)
             for c in cols
         ]
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}"
         )
         return True, None, 0, prev_rows, 0, False
+
+    if step.kind == "cluster_categories":
+        assert step.target_column is not None
+        qcol = quote_ident(step.target_column)
+        key_expr = f"lower(regexp_replace(CAST({qcol} AS VARCHAR), '[^A-Za-z0-9]+', '', 'g'))"
+        # Pick highest-frequency spelling per normalized key entirely inside DuckDB (zero raw values in Python).
+        conn.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _qcluster_map AS
+            WITH freq AS (
+                SELECT
+                    {key_expr} AS __ckey,
+                    CAST({qcol} AS VARCHAR) AS __val,
+                    COUNT(*)::BIGINT AS __cnt
+                FROM {prev_table}
+                WHERE {qcol} IS NOT NULL AND {key_expr} <> ''
+                GROUP BY 1, 2
+            )
+            SELECT __ckey, __val AS __canon
+            FROM freq
+            QUALIFY row_number() OVER (PARTITION BY __ckey ORDER BY __cnt DESC, __val ASC) = 1
+            """
+        )
+        aff_row = conn.execute(
+            f"""
+            SELECT COUNT(*)::BIGINT
+            FROM {prev_table} t
+            JOIN _qcluster_map m ON ({key_expr.replace(qcol, f't.{qcol}')}) = m.__ckey
+            WHERE t.{qcol} IS NOT NULL AND CAST(t.{qcol} AS VARCHAR) <> m.__canon
+            """
+        ).fetchone()
+        affected = int(aff_row[0] or 0) if aff_row else 0
+        select_list = [
+            f"COALESCE(m.__canon, CAST(t.{qcol} AS VARCHAR)) AS {qcol}" if c == step.target_column else f"t.{quote_raw_ident(c)}"
+            for c in cols
+        ]
+        conn.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE {next_table} AS
+            SELECT {', '.join(select_list)}
+            FROM {prev_table} t
+            LEFT JOIN _qcluster_map m ON ({key_expr.replace(qcol, f't.{qcol}')}) = m.__ckey
+            """
+        )
+        conn.execute("DROP TABLE IF EXISTS _qcluster_map")
+        return True, None, affected, prev_rows, 0, False
+
+    if step.kind == "resolve_invalid":
+        assert step.target_column is not None and step.constraint is not None
+        qcol = quote_ident(step.target_column)
+        if step.constraint == "not_future_date":
+            if _column_is_date(conn, prev_table, step.target_column):
+                d_expr = f"CAST({qcol} AS DATE)"
+            else:
+                trimmed = normalized_text_expr(qcol)
+                fmts = ", ".join(f"try_strptime({trimmed}, '{p}')" for p in (DATE_PATTERNS + TIMESTAMP_PATTERNS))
+                d_expr = f"CAST(COALESCE({fmts}, TRY_CAST({trimmed} AS TIMESTAMP)) AS DATE)"
+            bad_pred = f"({d_expr} IS NOT NULL AND {d_expr} > CURRENT_DATE)"
+        else:
+            num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
+            if step.constraint == "non_negative":
+                bad_pred = f"({num_expr} IS NOT NULL AND isfinite({num_expr}) AND {num_expr} < 0)"
+            elif step.constraint == "age_0_120":
+                bad_pred = f"({num_expr} IS NOT NULL AND isfinite({num_expr}) AND ({num_expr} < 0 OR {num_expr} > 120))"
+            else:  # percent_0_100
+                bad_pred = f"({num_expr} IS NOT NULL AND isfinite({num_expr}) AND ({num_expr} < 0 OR {num_expr} > 100))"
+
+        aff_row = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {bad_pred}").fetchone()
+        affected = int(aff_row[0] or 0) if aff_row else 0
+
+        if step.action == "drop_row":
+            conn.execute(
+                f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table} WHERE NOT {bad_pred}"
+            )
+            curr_rows = _table_count(conn, next_table)
+            return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
+
+        select_list = [
+            f"(CASE WHEN {bad_pred} THEN NULL ELSE {qcol} END) AS {qcol}" if c == step.target_column else quote_raw_ident(c)
+            for c in cols
+        ]
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}"
+        )
+        return True, None, affected, prev_rows, 0, False
 
     if step.kind in ("clip_outliers_iqr", "filter_outlier_iqr"):
         assert step.target_column is not None and step.multiplier is not None
@@ -187,7 +314,7 @@ def _execute_step(
                 f"ELSE {num_expr} END"
             )
             select_list = [
-                f"({clip_expr}) AS {quote_ident(c)}" if c == step.target_column else quote_ident(c)
+                f"({clip_expr}) AS {quote_ident(c)}" if c == step.target_column else quote_raw_ident(c)
                 for c in cols
             ]
             conn.execute(
@@ -196,7 +323,6 @@ def _execute_step(
             )
             return True, None, affected, prev_rows, 0, False
 
-        # filter_outlier_iqr: preserve NULL rows, drop out-of-bounds values.
         conn.execute(
             f"""
             CREATE OR REPLACE TEMP TABLE {next_table} AS
@@ -209,10 +335,82 @@ def _execute_step(
         return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
 
     if step.kind == "impute_dynamic":
-        assert step.target_column is not None and step.impute_strategy in ("median", "mean")
+        assert step.target_column is not None
         qcol = quote_ident(step.target_column)
+        strat = step.impute_strategy
+
+        if strat == "mode":
+            mode_row = conn.execute(
+                f"""
+                SELECT CAST({qcol} AS VARCHAR), COUNT(*)::BIGINT AS cnt
+                FROM {prev_table}
+                WHERE {qcol} IS NOT NULL AND trim(CAST({qcol} AS VARCHAR)) <> ''
+                GROUP BY 1
+                ORDER BY cnt DESC, 1 ASC
+                LIMIT 1
+                """
+            ).fetchone()
+            if not mode_row or mode_row[0] is None:
+                conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+                return False, "No non-null values available for mode imputation", 0, prev_rows, 0, False
+            mode_val = str(mode_row[0])
+            aff_row = conn.execute(
+                f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {qcol} IS NULL OR trim(CAST({qcol} AS VARCHAR)) = ''"
+            ).fetchone()
+            affected = int(aff_row[0] or 0) if aff_row else 0
+            select_list = [
+                f"(CASE WHEN {qcol} IS NULL OR trim(CAST({qcol} AS VARCHAR)) = '' THEN ? ELSE CAST({qcol} AS VARCHAR) END) AS {qcol}"
+                if c == step.target_column
+                else quote_raw_ident(c)
+                for c in cols
+            ]
+            conn.execute(
+                f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}",
+                [mode_val],
+            )
+            return True, None, affected, prev_rows, 0, False
+
         num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
-        agg_sql = f"approx_quantile({num_expr}, 0.50)" if step.impute_strategy == "median" else f"AVG({num_expr})"
+        agg_sql = f"approx_quantile({num_expr}, 0.50)" if strat in ("median", "group_median") else f"AVG({num_expr})"
+
+        if strat in ("group_median", "group_mean") and step.group_by:
+            qg = quote_ident(step.group_by)
+            global_row = conn.execute(
+                f"SELECT {agg_sql} FROM {prev_table} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})"
+            ).fetchone()
+            global_fill = float(global_row[0]) if global_row and global_row[0] is not None and math.isfinite(float(global_row[0])) else None
+            if global_fill is None:
+                conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+                return False, f"No numeric values available for {strat} imputation", 0, prev_rows, 0, False
+            conn.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE _qgrp_fill AS
+                SELECT CAST({qg} AS VARCHAR) AS __gkey, {agg_sql} AS __gfill
+                FROM {prev_table}
+                WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
+                GROUP BY 1
+                """
+            )
+            aff_row = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {num_expr} IS NULL").fetchone()
+            affected = int(aff_row[0] or 0) if aff_row else 0
+            select_list = [
+                f"COALESCE({num_expr.replace(qcol, f't.{qcol}')}, g.__gfill, ?) AS {qcol}"
+                if c == step.target_column
+                else f"t.{quote_raw_ident(c)}"
+                for c in cols
+            ]
+            conn.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE {next_table} AS
+                SELECT {', '.join(select_list)}
+                FROM {prev_table} t
+                LEFT JOIN _qgrp_fill g ON CAST(t.{qg} AS VARCHAR) = g.__gkey
+                """,
+                [global_fill],
+            )
+            conn.execute("DROP TABLE IF EXISTS _qgrp_fill")
+            return True, None, affected, prev_rows, 0, False
+
         val_row = conn.execute(
             f"SELECT {agg_sql} FROM {prev_table} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})"
         ).fetchone()
@@ -223,14 +421,12 @@ def _execute_step(
         )
         if fill_val is None:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, f"No non-null numeric values available for {step.impute_strategy} imputation", 0, prev_rows, 0, False
+            return False, f"No non-null numeric values available for {strat} imputation", 0, prev_rows, 0, False
 
-        aff_row = conn.execute(
-            f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {num_expr} IS NULL"
-        ).fetchone()
+        aff_row = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {num_expr} IS NULL").fetchone()
         affected = int(aff_row[0] or 0) if aff_row else 0
         select_list = [
-            f"(COALESCE({num_expr}, ?)) AS {quote_ident(c)}" if c == step.target_column else quote_ident(c)
+            f"(COALESCE({num_expr}, ?)) AS {quote_ident(c)}" if c == step.target_column else quote_raw_ident(c)
             for c in cols
         ]
         conn.execute(
@@ -238,6 +434,101 @@ def _execute_step(
             [fill_val],
         )
         return True, None, affected, prev_rows, 0, False
+
+    if step.kind == "scale_numeric":
+        assert step.target_column is not None
+        qcol = quote_ident(step.target_column)
+        derived = quote_ident(f"{step.target_column}_scaled")
+        num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
+        srow = conn.execute(
+            f"SELECT MIN({num_expr}), MAX({num_expr}), AVG({num_expr}), STDDEV_SAMP({num_expr}) FROM {prev_table}"
+        ).fetchone()
+        if not srow or srow[0] is None:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return False, "No numeric values available for scaling", 0, prev_rows, 0, False
+        min_v, max_v, avg_v, std_v = (float(x) if x is not None else 0.0 for x in srow)
+        if step.scale_method == "minmax":
+            span = max_v - min_v
+            if span <= 0:
+                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE 0.0 END"
+            else:
+                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE round(({num_expr} - {min_v}) / {span}, 6) END"
+        else:
+            if std_v <= 0:
+                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE 0.0 END"
+            else:
+                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE round(({num_expr} - {avg_v}) / {std_v}, 6) END"
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, ({expr}) AS {derived} FROM {prev_table}"
+        )
+        return True, None, prev_rows, prev_rows, 0, False
+
+    if step.kind == "bin_numeric":
+        assert step.target_column is not None
+        qcol = quote_ident(step.target_column)
+        derived = quote_ident(f"{step.target_column}_bin")
+        num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
+        n_bins = max(3, min(5, int(step.bin_count)))
+        labels = ["low", "medium", "high"] if n_bins == 3 else [f"bin_{i + 1}" for i in range(n_bins)]
+        if step.bin_strategy == "quantile":
+            fracs = [i / n_bins for i in range(1, n_bins)]
+            qrow = conn.execute(
+                f"SELECT approx_quantile({num_expr}, {fracs}) FROM {prev_table} WHERE {num_expr} IS NOT NULL"
+            ).fetchone()
+            cuts = [float(x) for x in (qrow[0] or []) if x is not None] if qrow else []
+        else:
+            mm = conn.execute(f"SELECT MIN({num_expr}), MAX({num_expr}) FROM {prev_table}").fetchone()
+            if not mm or mm[0] is None or mm[1] is None or float(mm[1]) <= float(mm[0]):
+                cuts = []
+            else:
+                step_w = (float(mm[1]) - float(mm[0])) / n_bins
+                cuts = [float(mm[0]) + step_w * i for i in range(1, n_bins)]
+        if not cuts:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return False, "Insufficient variance for numeric binning", 0, prev_rows, 0, False
+        case_parts = [f"WHEN {num_expr} IS NULL THEN NULL"]
+        for i, cut in enumerate(cuts):
+            case_parts.append(f"WHEN {num_expr} <= {cut} THEN {quote_sql_literal(labels[i])}")
+        case_parts.append(f"ELSE {quote_sql_literal(labels[-1])}")
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, (CASE {' '.join(case_parts)} END) AS {derived} FROM {prev_table}"
+        )
+        return True, None, prev_rows, prev_rows, 0, False
+
+    if step.kind == "encode_onehot":
+        assert step.target_column is not None
+        qcol = quote_ident(step.target_column)
+        cat_rows = conn.execute(
+            f"""
+            SELECT CAST({qcol} AS VARCHAR), COUNT(*)::BIGINT AS c
+            FROM {prev_table}
+            WHERE {qcol} IS NOT NULL AND trim(CAST({qcol} AS VARCHAR)) <> ''
+            GROUP BY 1
+            ORDER BY c DESC, 1 ASC
+            LIMIT {int(step.max_categories)}
+            """
+        ).fetchall()
+        if not cat_rows:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return False, "No categorical values found for one-hot encoding", 0, prev_rows, 0, False
+        oh_exprs: list[str] = []
+        oh_params: list[str] = []
+        used_derived: set[str] = set(cols)
+        for cat_val, _ in cat_rows:
+            slug = _slugify_value(str(cat_val))
+            d_name = f"{step.target_column}_is_{slug}"
+            sfx = 2
+            while d_name in used_derived:
+                d_name = f"{step.target_column}_is_{slug}_{sfx}"
+                sfx += 1
+            used_derived.add(d_name)
+            oh_exprs.append(f"(CASE WHEN CAST({qcol} AS VARCHAR) = ? THEN 1 ELSE 0 END) AS {quote_ident(d_name)}")
+            oh_params.append(str(cat_val))
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, {', '.join(oh_exprs)} FROM {prev_table}",
+            oh_params,
+        )
+        return True, None, prev_rows, prev_rows, 0, False
 
     if step.kind == "dedup_exact":
         if not step.dedup_columns:
@@ -283,7 +574,7 @@ def _write_zstd_parquet(
     row_count: int,
     row_group_size: int,
 ) -> list[Path]:
-    """Export final table to Zstd-compressed Apache Parquet (single file or sharded for huge outputs)."""
+    """Export final table to Zstd-compressed Apache Parquet (single file or sharded)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if row_count > SHARD_ROW_THRESHOLD:
         shard_dir = out_dir / "parts"
@@ -310,11 +601,98 @@ def _write_zstd_parquet(
     return [target]
 
 
+def _write_cleaned_csv(
+    conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    out_dir: Path,
+) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_target = out_dir / "cleaned.csv"
+    conn.execute(
+        f"COPY {table_name} TO {quote_sql_literal(csv_target.as_posix())} "
+        "(FORMAT CSV, HEADER true)"
+    )
+    return csv_target
+
+
+def _build_cleaned_bundle_zip(
+    *,
+    bundle_path: Path,
+    dataset_name: str,
+    parquet_paths: list[Path],
+    csv_path: Path | None,
+    report: ComplianceAuditReport,
+    report_bytes: bytes,
+) -> list[str]:
+    """Stream complete cleaned dataset folder into a ZIP file on disk (low RAM)."""
+    root_folder = f"{_dataset_slug(dataset_name)}-cleaned"
+    included: list[str] = []
+    manifest_lines: list[str] = []
+
+    with zipfile.ZipFile(bundle_path, mode="w", allowZip64=True) as zf:
+        for p in parquet_paths:
+            arcname = f"{root_folder}/parquet/{p.name}"
+            zf.write(p, arcname=arcname, compress_type=zipfile.ZIP_STORED)
+            included.append(arcname)
+            manifest_lines.append(f"{sha256_file_streaming(p)}  parquet/{p.name}")
+
+        if csv_path is not None and csv_path.is_file():
+            arcname = f"{root_folder}/csv/{csv_path.name}"
+            zf.write(csv_path, arcname=arcname, compress_type=zipfile.ZIP_DEFLATED)
+            included.append(arcname)
+            manifest_lines.append(f"{sha256_file_streaming(csv_path)}  csv/{csv_path.name}")
+
+        report_arc = f"{root_folder}/audit-report.json"
+        zf.writestr(report_arc, report_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        included.append(report_arc)
+        import hashlib
+
+        manifest_lines.append(f"{hashlib.sha256(report_bytes).hexdigest()}  audit-report.json")
+
+        m = report.metrics
+        readme_text = (
+            f"QAnalysis Cleaned Dataset Bundle\n"
+            f"================================\n"
+            f"Dataset: {dataset_name}\n"
+            f"Job ID: {report.job_id}\n"
+            f"Generated: {report.generated_at}\n"
+            f"Expires: {report.expires_at} (auto-deleted after retention window)\n\n"
+            f"Summary Metrics\n"
+            f"---------------\n"
+            f"Input rows:         {m.rows_input:,}\n"
+            f"Output rows:        {m.rows_output:,}\n"
+            f"Deduplicated rows:  {m.rows_deduplicated:,}\n"
+            f"PII values masked:  {m.pii_values_masked:,}\n"
+            f"Quality score:      {m.quality_score_before:.1f} -> {m.quality_score_after:.1f} "
+            f"({m.quality_delta:+.1f} pts)\n\n"
+            f"Lineage Chain (SHA-256)\n"
+            f"-----------------------\n"
+            f"Input Manifest: {report.lineage.input_manifest_sha256}\n"
+            f"Recipe:         {report.lineage.recipe_sha256}\n"
+            f"Output:         {report.lineage.output_sha256}\n"
+            f"Chain:          {report.lineage.lineage_chain_sha256}\n\n"
+            f"Verify integrity locally with:\n"
+            f"  sha256sum -c MANIFEST_SHA256.txt\n"
+        )
+        readme_arc = f"{root_folder}/README.txt"
+        zf.writestr(readme_arc, readme_text.encode("utf-8"), compress_type=zipfile.ZIP_DEFLATED)
+        included.append(readme_arc)
+
+        manifest_arc = f"{root_folder}/MANIFEST_SHA256.txt"
+        manifest_bytes = ("\n".join(manifest_lines) + "\n").encode("utf-8")
+        zf.writestr(manifest_arc, manifest_bytes, compress_type=zipfile.ZIP_DEFLATED)
+        included.append(manifest_arc)
+
+    return included
+
+
 def _verify_quality_gates(
     conn: duckdb.DuckDBPyConnection,
     *,
     final_table: str,
     parquet_paths: list[Path],
+    csv_path: Path | None,
+    bundle_path: Path | None,
     rows_input: int,
     rows_output: int,
     expected_columns: tuple[str, ...],
@@ -341,7 +719,7 @@ def _verify_quality_gates(
         )
     )
 
-    # 2. Deduplication gate (only when dedup rule was applied).
+    # 2. Deduplication gate.
     exact_dedup_applied = any(s.kind == "dedup_exact" and ok and not s.dedup_columns for s, ok in applied_steps)
     key_dedup_steps = [s for s, ok in applied_steps if s.kind == "dedup_keys" and ok]
     if exact_dedup_applied:
@@ -377,13 +755,13 @@ def _verify_quality_gates(
                     passed=rem_kdups == 0,
                     before_value=f"keys={','.join(last_key.dedup_columns)}",
                     after_value=f"{rem_kdups:,} duplicate keys",
-                    detail="All deduplication keys are unique in output Parquet."
+                    detail="All deduplication keys are unique in output."
                     if rem_kdups == 0
                     else f"{rem_kdups} duplicate key rows remain.",
                 )
             )
 
-    # 3. Disguised null cleanup gate.
+    # 3. Disguised null cleanup gate (case-insensitive).
     disguised_steps = [
         s for s, ok in applied_steps if s.kind == "select_transform" and s.disguised_tokens and ok
     ]
@@ -395,17 +773,18 @@ def _verify_quality_gates(
                 continue
             qcol = quote_ident(s.target_column)
             as_str = f"CAST({qcol} AS VARCHAR)"
-            trimmed = f"trim({as_str})"
+            trimmed = normalized_text_expr(qcol)
+            lower_trimmed = f"lower({trimmed})"
             preds = []
             params: list[str] = []
-            trimmed_toks = [t for t in s.disguised_tokens if t not in ("", " ")]
+            lower_toks = list(dict.fromkeys(t.lower() for t in s.disguised_tokens if t not in ("", " ")))
             if "" in s.disguised_tokens:
                 preds.append(f"{as_str} = ''")
             if " " in s.disguised_tokens:
                 preds.append(f"({as_str} <> '' AND {trimmed} = '')")
-            if trimmed_toks:
-                preds.append(f"{trimmed} IN ({', '.join('?' for _ in trimmed_toks)})")
-                params.extend(trimmed_toks)
+            if lower_toks:
+                preds.append(f"{lower_trimmed} IN ({', '.join('?' for _ in lower_toks)})")
+                params.extend(lower_toks)
             if preds:
                 rem = conn.execute(
                     f"SELECT COUNT(*)::BIGINT FROM {final_table} WHERE {qcol} IS NOT NULL AND ({' OR '.join(preds)})",
@@ -424,7 +803,7 @@ def _verify_quality_gates(
             )
         )
 
-    # 4. PII masking verification gate (RE2 regex scan on surviving masked columns).
+    # 4. PII masking verification gate.
     mask_steps = [s for s, ok in applied_steps if s.pii_type is not None and ok]
     if mask_steps:
         remaining_pii = 0
@@ -449,7 +828,7 @@ def _verify_quality_gates(
             )
         )
 
-    # 5. Schema completeness & Zstd Parquet readability gate.
+    # 5. Schema & Zstd Parquet readability gate.
     missing_expected = [c for c in expected_columns if c not in live_cols]
     zstd_ok = True
     readback_rows = 0
@@ -477,7 +856,40 @@ def _verify_quality_gates(
         )
     )
 
-    # 6. Quality score delta gate.
+    # 6. CSV readability gate (when emitted).
+    if csv_path is not None and csv_path.is_file():
+        csv_rc = conn.execute(
+            f"SELECT COUNT(*)::BIGINT FROM read_csv_auto({quote_sql_literal(csv_path.as_posix())}, header=true)"
+        ).fetchone()
+        csv_rows = int(csv_rc[0] or 0) if csv_rc else 0
+        gates.append(
+            QualityGateResult(
+                gate_name="csv_export_readable",
+                passed=csv_rows == rows_output,
+                before_value="raw input",
+                after_value=f"{csv_rows:,} CSV rows",
+                detail="Cleaned CSV read back cleanly with matching row count."
+                if csv_rows == rows_output
+                else f"CSV row mismatch: {csv_rows}/{rows_output}",
+            )
+        )
+
+    # 7. Bundle ZIP integrity check (when emitted).
+    if bundle_path is not None and bundle_path.is_file():
+        zip_ok = zipfile.is_zipfile(bundle_path)
+        gates.append(
+            QualityGateResult(
+                gate_name="bundle_zip_integrity",
+                passed=zip_ok,
+                before_value="unbundled",
+                after_value=f"{bundle_path.stat().st_size:,} bytes",
+                detail="Complete cleaned dataset folder ZIP verified readable."
+                if zip_ok
+                else "ZIP archive verification failed.",
+            )
+        )
+
+    # 8. Quality score delta gate.
     improved = quality_score_after >= fingerprint_before.quality_score_before
     gates.append(
         QualityGateResult(
@@ -511,12 +923,10 @@ def run_execute_job(
     local_output_dir: Path | None = None,
     progress_cb: ProgressFn | None = None,
 ) -> ExecuteResult:
-    """Execute Pass 3 cleaning + Zstd Parquet export + verification gates + Pass 4 audit lineage."""
+    """Execute 5-phase cleaning, triple export (Parquet + CSV + ZIP), gates, and SHA-256 lineage."""
     started = time.perf_counter()
     validated_recipe = (
-        recipe
-        if isinstance(recipe, CleaningRecipe)
-        else CleaningRecipe.model_validate(recipe)
+        recipe if isinstance(recipe, CleaningRecipe) else CleaningRecipe.model_validate(recipe)
     )
     out_prefix = sanitize_object_key(output_prefix or f"clean/{job_id}")
     art_prefix = sanitize_object_key(artifact_prefix or f"artifacts/{job_id}")
@@ -543,17 +953,10 @@ def run_execute_job(
             rows_input = _table_count(conn, "unified_raw")
 
             if settings.storage_mode == "s3" and not settings.pii_hash_salt_secret:
-                raise RuntimeError(
-                    "PII_HASH_SALT_SECRET must be configured when STORAGE_MODE='s3'"
-                )
+                raise RuntimeError("PII_HASH_SALT_SECRET must be configured when STORAGE_MODE='s3'")
             effective_pii_salt = settings.pii_hash_salt_secret or secrets.token_hex(32)
 
-            # Compile strictly whitelisted JSON recipe -> parameterized SQL plan.
-            plan = compile_recipe(
-                validated_recipe,
-                initial_cols,
-                pii_salt=effective_pii_salt,
-            )
+            plan = compile_recipe(validated_recipe, initial_cols, pii_salt=effective_pii_salt)
 
             applied_audits: list[AppliedRuleAudit] = []
             for sk in plan.skipped:
@@ -575,6 +978,8 @@ def run_execute_job(
             rows_deduplicated = 0
             pii_values_masked = 0
             executed_steps: list[tuple[CompiledStep, bool]] = []
+            ops_by_col: dict[str, list[str]] = {}
+            renamed_to_orig: dict[str, str] = {}
             total_steps = len(plan.steps)
 
             for idx, step in enumerate(plan.steps):
@@ -586,6 +991,12 @@ def run_execute_job(
                     rows_deduplicated += affected
                 pii_values_masked += pii_delta
                 executed_steps.append((step, applied))
+
+                if step.kind == "rename_column" and applied and step.target_column and step.new_name:
+                    renamed_to_orig[step.new_name] = renamed_to_orig.get(step.target_column, step.target_column)
+                if applied and step.target_column:
+                    track_col = step.new_name if step.kind == "rename_column" and step.new_name else step.target_column
+                    ops_by_col.setdefault(track_col, []).append(step.rule.op)
 
                 applied_audits.append(
                     AppliedRuleAudit(
@@ -614,13 +1025,12 @@ def run_execute_job(
                         + (f" on {step.target_column}" if step.target_column else ""),
                     )
 
-            # Materialize final_table if no rules ran.
             if current_table == "unified_raw":
                 conn.execute("CREATE OR REPLACE TEMP TABLE _qfinal AS SELECT * FROM unified_raw")
                 current_table = "_qfinal"
 
             if progress_cb:
-                progress_cb(70, "verifying", "Writing Zstd-compressed Apache Parquet output")
+                progress_cb(70, "verifying", "Writing Zstd Parquet, cleaned CSV, and folder bundle")
 
             parquet_local_dir = local_output_dir if local_output_dir is not None else (work_dir / "parquet")
             parquet_paths = _write_zstd_parquet(
@@ -631,7 +1041,6 @@ def run_execute_job(
                 row_group_size=settings.duckdb_row_group_size,
             )
 
-            # Compute output file digests & upload (if R2 or local store destination differs).
             output_artifacts: list[OutputArtifactFile] = []
             bytes_output_parquet = 0
             for p in parquet_paths:
@@ -656,11 +1065,29 @@ def run_execute_job(
                     )
                 )
 
-            if progress_cb:
-                progress_cb(85, "verifying", "Running post-cleaning verification gates and quality re-score")
+            # Optional cleaned.csv export for direct Excel/Sheets inspection.
+            csv_path: Path | None = None
+            csv_artifact: CsvArtifactFile | None = None
+            if curr_rows <= MAX_CSV_EXPORT_ROWS and bytes_output_parquet <= MAX_CSV_PARQUET_BYTES:
+                csv_dir = local_output_dir if local_output_dir is not None else (work_dir / "csv")
+                csv_path = _write_cleaned_csv(conn, current_table, csv_dir)
+                csv_size = csv_path.stat().st_size
+                csv_sha = sha256_file_streaming(csv_path)
+                csv_key = sanitize_object_key(f"{out_prefix}/{csv_path.name}")
+                if local_output_dir is None:
+                    storage.put_file(csv_path, csv_key, "text/csv; charset=utf-8")
+                csv_artifact = CsvArtifactFile(
+                    object_key=csv_key,
+                    file_name=csv_path.name,
+                    size_bytes=csv_size,
+                    row_count=curr_rows,
+                    sha256=csv_sha,
+                )
 
-            # Re-profile cleaned table for honest qualityScoreAfter (0 LLM tokens).
-            _, _, _, _, _, _, _, quality_score_after = profile_unified_table(
+            if progress_cb:
+                progress_cb(82, "verifying", "Re-profiling cleaned output and running quality gates")
+
+            _, _, _, _, after_profiles, _, _, _, quality_score_after = profile_unified_table(
                 conn,
                 current_table,
                 column_types={},
@@ -669,10 +1096,39 @@ def run_execute_job(
                 drift_event_count=0,
             )
 
+            before_by_name = {c.name: c for c in fingerprint.columns}
+            column_diffs: list[ColumnDiffSummary] = []
+            for ap in after_profiles[:256]:
+                orig_name = renamed_to_orig.get(ap.name, ap.name)
+                bp = before_by_name.get(orig_name)
+                column_diffs.append(
+                    ColumnDiffSummary(
+                        column=ap.name,
+                        type_before=bp.inferred_type if bp else "NEW",
+                        type_after=ap.inferred_type,
+                        nulls_before=bp.null_count if bp else 0,
+                        nulls_after=ap.null_count,
+                        disguised_nulls_before=bp.disguised_null_count if bp else 0,
+                        disguised_nulls_after=ap.disguised_null_count,
+                        outliers_before=bp.numeric_stats.iqr_outlier_count if (bp and bp.numeric_stats) else 0,
+                        outliers_after=ap.numeric_stats.iqr_outlier_count if ap.numeric_stats else 0,
+                        operations=ops_by_col.get(ap.name, [])[:20],
+                    )
+                )
+
+            # Check ZIP bundle eligibility before building final audit report.
+            total_bundle_in = bytes_output_parquet + (csv_path.stat().st_size if csv_path else 0)
+            will_bundle = total_bundle_in <= MAX_BUNDLE_INPUT_BYTES
+            bundle_path_candidate = (
+                (local_output_dir if local_output_dir is not None else work_dir)
+                / f"{_dataset_slug(dataset_name)}-cleaned.zip"
+            )
             quality_gates = _verify_quality_gates(
                 conn,
                 final_table=current_table,
                 parquet_paths=parquet_paths,
+                csv_path=csv_path,
+                bundle_path=None,
                 rows_input=rows_input,
                 rows_output=curr_rows,
                 expected_columns=plan.final_columns,
@@ -725,7 +1181,51 @@ def run_execute_job(
             llm_prompt_tokens=llm_prompt_tokens,
             llm_completion_tokens=llm_completion_tokens,
         )
+        report = report.model_copy(
+            update={"csv_file": csv_artifact, "column_diffs": column_diffs}
+        )
 
+        # Build complete cleaned folder ZIP bundle (Parquet + CSV + report + README + SHA-256 manifest).
+        bundle_path: Path | None = None
+        if will_bundle:
+            pre_bundle_bytes = canonical_json_bytes(report.model_dump(by_alias=True, mode="json"))
+            included_files = _build_cleaned_bundle_zip(
+                bundle_path=bundle_path_candidate,
+                dataset_name=dataset_name,
+                parquet_paths=parquet_paths,
+                csv_path=csv_path,
+                report=report,
+                report_bytes=pre_bundle_bytes,
+            )
+            bundle_path = bundle_path_candidate
+            bundle_sha = sha256_file_streaming(bundle_path)
+            bundle_key = sanitize_object_key(f"{art_prefix}/{bundle_path.name}")
+            if local_output_dir is None:
+                storage.put_file(bundle_path, bundle_key, "application/zip")
+            bundle_artifact = BundleArtifactFile(
+                object_key=bundle_key,
+                file_name=bundle_path.name,
+                size_bytes=bundle_path.stat().st_size,
+                sha256=bundle_sha,
+                contains_csv=csv_path is not None,
+                included_files=included_files[:250],
+            )
+            bundle_gate = QualityGateResult(
+                gate_name="bundle_zip_integrity",
+                passed=zipfile.is_zipfile(bundle_path),
+                before_value="unbundled",
+                after_value=f"{bundle_path.stat().st_size:,} bytes",
+                detail="Complete cleaned dataset folder ZIP verified readable.",
+            )
+            report = report.model_copy(
+                update={
+                    "bundle_file": bundle_artifact,
+                    "quality_gates": [*report.quality_gates, bundle_gate],
+                }
+            )
+            # Re-pack audit-report.json inside ZIP? Keep bundle digest immutable; external audit-report.json carries bundleFile metadata.
+
+        report = ComplianceAuditReport.model_validate(report.model_dump(by_alias=True, mode="json"))
         report_bytes = canonical_json_bytes(report.model_dump(by_alias=True, mode="json"))
         report_key = sanitize_object_key(f"{art_prefix}/audit-report.json")
         report_path: Path | None = None
@@ -737,12 +1237,14 @@ def run_execute_job(
             storage.put_bytes(report_bytes, report_key, "application/json")
 
         if progress_cb:
-            progress_cb(100, "verifying", "Compliance audit report and SHA-256 lineage written")
+            progress_cb(100, "verifying", "Compliance audit report, cleaned exports, and SHA-256 lineage written")
 
         return ExecuteResult(
             audit=report,
             report_object_key=report_key,
             output_paths=parquet_paths,
+            csv_path=csv_path,
+            bundle_path=bundle_path,
             report_path=report_path,
         )
     finally:

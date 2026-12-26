@@ -10,6 +10,8 @@ import {
   Copy,
   Download,
   FileJson,
+  FileSpreadsheet,
+  FolderArchive,
   Printer,
   ShieldCheck,
   XCircle,
@@ -118,6 +120,34 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
     }
   };
 
+  const handleDownloadBundle = async () => {
+    const res = await ensureDownloadUrls();
+    if (!res) return;
+    if (!res.bundleDownloadUrl) {
+      setDownloadError("ZIP bundle is unavailable for this dataset (skipped above the 150 MB limit).");
+      return;
+    }
+    await handleDownloadParquet(
+      res.bundleDownloadUrl,
+      res.bundleFileName ?? `${audit.datasetName}-cleaned.zip`,
+      "__bundle",
+    );
+  };
+
+  const handleDownloadCsv = async () => {
+    const res = await ensureDownloadUrls();
+    if (!res) return;
+    if (!res.csvDownloadUrl) {
+      setDownloadError("Standalone CSV export is unavailable for this dataset (over the row/size limit).");
+      return;
+    }
+    await handleDownloadParquet(
+      res.csvDownloadUrl,
+      res.csvFileName ?? `${audit.datasetName}-cleaned.csv`,
+      "__csv",
+    );
+  };
+
   const handleDownloadFirstOrFetch = async () => {
     const res = await ensureDownloadUrls();
     if (!res) return;
@@ -208,9 +238,38 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
           </div>
 
           <div className="no-print flex flex-wrap items-center gap-2">
+            {audit.bundleFile !== null && (
+              <Button
+                onClick={handleDownloadBundle}
+                disabled={loadingUrls || downloadingKey !== null}
+                className="min-h-11 sm:min-h-9"
+              >
+                <FolderArchive className="h-4 w-4" aria-hidden="true" />
+                {downloadingKey === "__bundle"
+                  ? "Downloading…"
+                  : "Download Cleaned Folder (.zip)"}
+              </Button>
+            )}
+            {audit.csvFile !== null && (
+              <Button
+                variant={audit.bundleFile !== null ? "secondary" : "default"}
+                onClick={handleDownloadCsv}
+                disabled={loadingUrls || downloadingKey !== null}
+                className="min-h-11 sm:min-h-9"
+              >
+                <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
+                {downloadingKey === "__csv" ? "Downloading…" : "Download Cleaned CSV"}
+              </Button>
+            )}
             <Button
+              variant={
+                audit.bundleFile !== null || audit.csvFile !== null
+                  ? "secondary"
+                  : "default"
+              }
               onClick={handleDownloadFirstOrFetch}
               disabled={loadingUrls || downloadingKey !== null}
+              className="min-h-11 sm:min-h-9"
             >
               <Download className="h-4 w-4" aria-hidden="true" />
               {loadingUrls
@@ -221,16 +280,41 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
               variant="secondary"
               onClick={handleDownloadAuditJson}
               disabled={downloadingKey !== null}
+              className="min-h-11 sm:min-h-9"
             >
               <FileJson className="h-4 w-4" aria-hidden="true" />
               Audit JSON
             </Button>
-            <Button variant="outline" onClick={() => window.print()}>
+            <Button
+              variant="outline"
+              onClick={() => window.print()}
+              className="min-h-11 sm:min-h-9"
+            >
               <Printer className="h-4 w-4" aria-hidden="true" />
               Print / Export PDF
             </Button>
           </div>
         </div>
+
+        {/* Bundle contents summary */}
+        {audit.bundleFile ? (
+          <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-border bg-surface-muted/35 px-5 py-2.5 text-xs text-ink-muted sm:px-6">
+            <span>
+              Bundle <span className="font-mono text-ink">{audit.bundleFile.fileName}</span>{" "}
+              ({formatBytes(audit.bundleFile.sizeBytes)}):{" "}
+              <span className="font-mono">
+                {audit.bundleFile.includedFiles.join(", ")}
+              </span>
+            </span>
+            <span className="tabular-nums font-mono">
+              SHA-256 {truncateHash(audit.bundleFile.sha256, 8, 6)}
+            </span>
+          </div>
+        ) : audit.bundleFile === null ? (
+          <div className="no-print border-b border-border bg-surface-muted/35 px-5 py-2.5 text-xs text-ink-muted sm:px-6">
+            ZIP folder bundle was skipped because total output exceeded the 150 MB single-archive limit. Download the Parquet outputs directly below.
+          </div>
+        ) : null}
 
         {downloadError && (
           <div
@@ -351,8 +435,8 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
           <div className="inline-flex items-center gap-1.5 text-ink">
             <ShieldCheck className="h-3.5 w-3.5 text-accent-text" aria-hidden="true" />
             <span>
-              R2 {audit.storagePolicy.storageClass} · 12h active purge (
-              {audit.storagePolicy.autoDeleteHours}h R2 fallback) · $
+              Amazon S3 {audit.storagePolicy.storageClass} · 12h active purge (
+              {audit.storagePolicy.autoDeleteHours}h S3 fallback) · $
               {audit.storagePolicy.egressCostUsd} egress
             </span>
           </div>
@@ -416,6 +500,90 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
           </table>
         </div>
       </Card>
+
+      {/* Before vs After Column Diff */}
+      {audit.columnDiffs && audit.columnDiffs.length > 0 && (
+        <Card className="overflow-hidden print-avoid-break">
+          <div className="border-b border-border px-5 py-4 sm:px-6">
+            <h3 className="text-md font-semibold text-ink">
+              Before vs. after column diff ({formatCount(audit.columnDiffs.length)})
+            </h3>
+            <p className="text-xs text-ink-muted">
+              Per-column type conversions, null resolution, disguised null removal, and outlier changes.
+            </p>
+          </div>
+          <div className="overflow-x-auto print-expand">
+            <table className="w-full min-w-[700px] text-left text-sm">
+              <thead className="border-b border-border bg-surface-muted/40 text-xs font-medium text-ink-muted">
+                <tr>
+                  <th className="px-5 py-2.5 sm:px-6">Column</th>
+                  <th className="px-3 py-2.5">Type</th>
+                  <th className="px-3 py-2.5 text-right">Nulls</th>
+                  <th className="px-3 py-2.5 text-right">Disguised</th>
+                  <th className="px-3 py-2.5 text-right">Outliers</th>
+                  <th className="px-5 py-2.5 sm:px-6">Operations</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border/70">
+                {audit.columnDiffs.map((diff) => (
+                  <tr key={diff.column}>
+                    <td className="px-5 py-2.5 sm:px-6 font-mono text-xs font-medium text-ink">
+                      {diff.column}
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-xs text-ink-muted whitespace-nowrap">
+                      {diff.typeBefore === diff.typeAfter ? (
+                        diff.typeAfter
+                      ) : (
+                        <>
+                          {diff.typeBefore}{" "}
+                          <span className="text-accent-text">→ {diff.typeAfter}</span>
+                        </>
+                      )}
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
+                      <span className="text-ink-muted">{formatCount(diff.nullsBefore)}</span>{" "}
+                      →{" "}
+                      <span className={diff.nullsAfter < diff.nullsBefore ? "text-success-text font-medium" : "text-ink"}>
+                        {formatCount(diff.nullsAfter)}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
+                      <span className="text-ink-muted">{formatCount(diff.disguisedNullsBefore)}</span>{" "}
+                      →{" "}
+                      <span className={diff.disguisedNullsAfter < diff.disguisedNullsBefore ? "text-success-text font-medium" : "text-ink"}>
+                        {formatCount(diff.disguisedNullsAfter)}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
+                      <span className="text-ink-muted">{formatCount(diff.outliersBefore)}</span>{" "}
+                      →{" "}
+                      <span className={diff.outliersAfter < diff.outliersBefore ? "text-success-text font-medium" : "text-ink"}>
+                        {formatCount(diff.outliersAfter)}
+                      </span>
+                    </td>
+                    <td className="px-5 py-2.5 sm:px-6">
+                      <div className="flex flex-wrap gap-1">
+                        {diff.operations.length > 0 ? (
+                          diff.operations.map((op) => (
+                            <span
+                              key={op}
+                              className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-ink"
+                            >
+                              {op}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-xs text-ink-muted">—</span>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </Card>
+      )}
 
       {/* Cryptographic SHA-256 Lineage Chain */}
       <Card className="overflow-hidden print-avoid-break">

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections import Counter
 from typing import Callable
 
@@ -11,10 +12,13 @@ import duckdb
 
 from qengine.models import (
     DISGUISED_NULL_TOKENS,
+    LOWER_DISGUISED_NULL_TOKENS,
     ColumnProfile,
     DatasetFingerprint,
     DisguisedNullCount,
+    DomainConstraint,
     FileSummaryStats,
+    HistogramBin,
     InputManifestFile,
     NumericStats,
     PiiSignal,
@@ -35,45 +39,208 @@ from qengine.storage import (
     quote_sql_literal,
 )
 
-# Shared regex matching optional currency/thousands formatting before DOUBLE cast.
-NUMERIC_CLEAN_REGEX = r"^-?\$?-?[0-9][0-9,]*(\.[0-9]+)?([eE][+-]?[0-9]+)?$"
-BIGINT_CLEAN_REGEX = r"^-?[0-9][0-9,]*$"
-BOOL_CLEAN_REGEX = r"(?i)^(true|false|yes|no)$"
+# Currency symbols ($ € £ ₹), commas, trailing %, and accounting negatives (123.45).
+NUMERIC_CLEAN_REGEX = r"^\(?-?[\$€£₹]?\s*-?[0-9][0-9,]*(\.[0-9]+)?([eE][+-]?[0-9]+)?\s*%?\)?$"
+BIGINT_CLEAN_REGEX = r"^\(?-?[0-9][0-9,]*(\.0+)?\)?$"
+BOOL_CLEAN_REGEX = r"(?i)^(true|false|yes|no|y|n)$"
+
 DATE_PATTERNS: tuple[str, ...] = (
     "%Y-%m-%d",
     "%m/%d/%Y",
     "%d/%m/%Y",
     "%Y/%m/%d",
     "%d-%m-%Y",
+    "%m-%d-%Y",
+    "%Y.%m.%d",
+    "%d.%m.%Y",
+    "%m/%d/%y",
+    "%d/%m/%y",
+    "%d-%b-%Y",
+    "%b %d, %Y",
 )
 TIMESTAMP_PATTERNS: tuple[str, ...] = (
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%dT%H:%M:%S",
     "%Y-%m-%dT%H:%M:%SZ",
+    "%d/%m/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M:%S",
 )
 
-# Trimmed disguised-null tokens (excludes "" and " " which are matched explicitly).
-_TRIMMED_DISGUISED_TOKENS: tuple[str, ...] = tuple(
-    t for t in DISGUISED_NULL_TOKENS if t not in ("", " ")
+# Representative canonical token string for each lowercase disguised null key.
+_CANONICAL_TOKEN_BY_LOWER: dict[str, str] = {}
+for _tok in DISGUISED_NULL_TOKENS:
+    if _tok in ("", " "):
+        continue
+    _low = _tok.lower()
+    if _low not in _CANONICAL_TOKEN_BY_LOWER:
+        _CANONICAL_TOKEN_BY_LOWER[_low] = _tok
+
+_NON_CONTINUOUS_TOKENS: frozenset[str] = frozenset(
+    {
+        "id",
+        "uuid",
+        "guid",
+        "zip",
+        "zipcode",
+        "postal",
+        "postcode",
+        "pincode",
+        "year",
+        "month",
+        "day",
+        "quarter",
+        "rating",
+        "stars",
+        "phone",
+        "mobile",
+        "ssn",
+        "index",
+        "unnamed",
+        "code",
+        "sku",
+        "rank",
+    }
 )
+_KEY_TOKENS: frozenset[str] = frozenset(
+    {"id", "uuid", "guid", "key", "pk", "sku", "order", "transaction", "customer", "employee", "user"}
+)
+_NON_NEGATIVE_TOKENS: frozenset[str] = frozenset(
+    {
+        "price",
+        "cost",
+        "qty",
+        "quantity",
+        "amount",
+        "total",
+        "spent",
+        "salary",
+        "wage",
+        "income",
+        "revenue",
+        "sales",
+        "count",
+        "units",
+        "fee",
+        "tax",
+        "discount",
+        "weight",
+        "height",
+        "distance",
+        "duration",
+        "balance",
+    }
+)
+_AGE_TOKENS: frozenset[str] = frozenset({"age", "ages", "yearsold"})
+_PERCENT_TOKENS: frozenset[str] = frozenset({"pct", "percent", "percentage", "completion", "ratio"})
+_PAST_DATE_TOKENS: frozenset[str] = frozenset(
+    {"dob", "birth", "birthdate", "birthday", "transaction", "order", "signup", "joined", "created", "hired"}
+)
+
+
+def _header_tokens(col_name: str) -> set[str]:
+    clean = re.sub(r"[^a-z0-9]+", "_", col_name.strip().lower()).strip("_")
+    return {t for t in clean.split("_") if t}
+
+
+def sanitize_header_to_snake(raw_name: str, index: int, used: set[str]) -> str:
+    """Convert any raw header (with BOM, symbols, spaces, or leading digit) into safe snake_case."""
+    cleaned = raw_name.replace("\ufeff", "").replace("\u00a0", " ").strip()
+    if not cleaned:
+        cleaned = f"col_{index + 1}"
+    # Preserve semantic currency/unit tags when stripping symbols.
+    cleaned = cleaned.replace("($)", "_usd").replace("(€)", "_eur").replace("(£)", "_gbp").replace("(₹)", "_inr")
+    cleaned = cleaned.replace("$", "usd ").replace("%", " pct ").replace("#", " num ")
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "_", cleaned.lower()).strip("_")
+    if not cleaned:
+        cleaned = f"col_{index + 1}"
+    if cleaned[0].isdigit():
+        cleaned = f"col_{cleaned}"
+    cleaned = cleaned[:120]
+    candidate = cleaned
+    suffix = 2
+    while candidate in used:
+        candidate = f"{cleaned[:112]}_{suffix}"
+        suffix += 1
+    used.add(candidate)
+    return candidate
+
+
+def is_safe_write_header(name: str) -> bool:
+    return bool(re.fullmatch(r"^[A-Za-z_][A-Za-z0-9_.\- /]{0,127}$", name)) and (
+        "--" not in name and "/*" not in name and "*/" not in name and ";" not in name
+    )
+
+
+def needs_header_normalization(name: str) -> bool:
+    """True if header has spaces, uppercase/symbols, leading digit, or unsafe SQL chars."""
+    if not is_safe_write_header(name):
+        return True
+    if name != name.strip() or "  " in name or "\ufeff" in name:
+        return True
+    if not re.fullmatch(r"^[a-z_][a-z0-9_]*$", name):
+        return True
+    return False
+
+
+def is_non_continuous_numeric_column(col_name: str) -> bool:
+    """True for identifiers, years, zip codes, ratings, or phone/SSN columns (skip IQR clipping)."""
+    if is_sensitive_identifier_column(col_name):
+        return True
+    tokens = _header_tokens(col_name)
+    if tokens & _NON_CONTINUOUS_TOKENS:
+        return True
+    lower = col_name.lower().strip()
+    if lower.endswith("_no") or lower.endswith("_num") or lower.startswith("unnamed"):
+        return True
+    return False
+
+
+def detect_domain_constraint(col_name: str, effective_type: str) -> DomainConstraint | None:
+    """Return a safe domain constraint hint inferred strictly from column name and type."""
+    tokens = _header_tokens(col_name)
+    if effective_type in ("DATE", "TIMESTAMP"):
+        if tokens & _PAST_DATE_TOKENS:
+            return "not_future_date"
+        return None
+    if effective_type in ("BIGINT", "DOUBLE"):
+        if tokens & _AGE_TOKENS:
+            return "age_0_120"
+        if tokens & _PERCENT_TOKENS:
+            return "percent_0_100"
+        if tokens & _NON_NEGATIVE_TOKENS:
+            return "non_negative"
+    return None
+
+
+def normalized_text_expr(col_sql: str) -> str:
+    """Unicode-safe whitespace/BOM/NBSP cleanup expression for VARCHAR inspection & hygiene."""
+    return (
+        f"trim(regexp_replace("
+        f"replace(replace(CAST({col_sql} AS VARCHAR), chr(160), ' '), chr(65279), ''), "
+        f"'\\s+', ' ', 'g'))"
+    )
 
 
 def safe_double_expr(col_sql: str) -> str:
-    """Safe RE2-free SQL expression casting formatted numeric strings (e.g. '$1,234.50') to DOUBLE."""
-    s = f"trim(CAST({col_sql} AS VARCHAR))"
-    return (
-        f"TRY_CAST(CASE WHEN regexp_matches({s}, '{NUMERIC_CLEAN_REGEX}') "
-        f"THEN replace(replace({s}, ',', ''), '$', '') ELSE {s} END AS DOUBLE)"
+    """Parse formatted numeric strings ('$1,234.50', '€99', '(42.5)', '45%') into DOUBLE."""
+    s = normalized_text_expr(col_sql)
+    stripped = (
+        f"CASE WHEN left({s}, 1) = '(' AND right({s}, 1) = ')' "
+        f"THEN concat('-', regexp_replace(substring({s}, 2, length({s}) - 2), '[\\$€£₹,%\\s]', '', 'g')) "
+        f"ELSE regexp_replace({s}, '[\\$€£₹,%\\s]', '', 'g') END"
     )
+    return f"TRY_CAST(CASE WHEN regexp_matches({s}, '{NUMERIC_CLEAN_REGEX}') THEN {stripped} ELSE {s} END AS DOUBLE)"
 
 
 def safe_bigint_expr(col_sql: str) -> str:
-    """Safe SQL expression casting integer strings (with optional commas) to BIGINT."""
-    s = f"trim(CAST({col_sql} AS VARCHAR))"
-    return (
-        f"TRY_CAST(CASE WHEN regexp_matches({s}, '{BIGINT_CLEAN_REGEX}') "
-        f"THEN replace({s}, ',', '') ELSE {s} END AS BIGINT)"
+    """Parse integer strings (including commas, accounting negatives, or '.0') into BIGINT."""
+    s = normalized_text_expr(col_sql)
+    stripped = (
+        f"CASE WHEN left({s}, 1) = '(' AND right({s}, 1) = ')' "
+        f"THEN concat('-', regexp_replace(regexp_replace(substring({s}, 2, length({s}) - 2), ',', '', 'g'), '\\.0+$', '')) "
+        f"ELSE regexp_replace(regexp_replace({s}, ',', '', 'g'), '\\.0+$', '') END"
     )
+    return f"TRY_CAST(CASE WHEN regexp_matches({s}, '{BIGINT_CLEAN_REGEX}') THEN {stripped} ELSE {s} END AS BIGINT)"
 
 
 def _normalize_duckdb_type(raw_type: str) -> str:
@@ -106,8 +273,9 @@ def _build_date_coalesce(col_expr: str, patterns: tuple[str, ...]) -> str:
 
 
 def _non_disguised_predicate(trimmed_expr: str) -> str:
-    quoted_tokens = ", ".join(quote_sql_literal(t) for t in _TRIMMED_DISGUISED_TOKENS)
-    return f"({trimmed_expr} IS NOT NULL AND {trimmed_expr} <> '' AND {trimmed_expr} NOT IN ({quoted_tokens}))"
+    lower_expr = f"lower({trimmed_expr})"
+    quoted_tokens = ", ".join(quote_sql_literal(t) for t in LOWER_DISGUISED_NULL_TOKENS)
+    return f"({trimmed_expr} IS NOT NULL AND {trimmed_expr} <> '' AND {lower_expr} NOT IN ({quoted_tokens}))"
 
 
 def compute_quality_score(
@@ -117,10 +285,11 @@ def compute_quality_score(
     drift_event_count: int,
     total_rows: int,
     total_pii_matches: int,
+    empty_row_count: int = 0,
 ) -> float:
     """Deterministic weighted 0-100 dataset quality score used identically before & after cleaning."""
     if not columns or total_rows <= 0:
-        return 100.0 if not columns else 100.0
+        return 100.0
 
     n_cols = len(columns)
     avg_null_rate = sum(c.null_rate for c in columns) / n_cols
@@ -130,6 +299,10 @@ def compute_quality_score(
     avg_outlier_rate = (
         sum(c.numeric_stats.iqr_outlier_rate for c in columns if c.numeric_stats) / n_cols
     )
+    avg_domain_err_rate = sum(c.domain_invalid_count / total_rows for c in columns) / n_cols
+    cluster_col_ratio = sum(1 for c in columns if c.clusterable_variant_count > 0) / n_cols
+    empty_row_rate = min(1.0, empty_row_count / max(1, total_rows))
+    junk_col_ratio = sum(1 for c in columns if c.is_empty_or_junk) / n_cols
     pii_col_ratio = (
         sum(1 for c in columns if any(s.match_count > 0 for s in c.pii_signals)) / n_cols
     )
@@ -142,17 +315,19 @@ def compute_quality_score(
 
     null_penalty = min(15.0, avg_null_rate * 20.0)
     disguised_penalty = min(20.0, avg_disguised_rate * 80.0)
-    dup_penalty = min(18.0, exact_duplicate_rate * 60.0)
-    drift_penalty = min(12.0, drift_event_count * 3.0)
-    hygiene_penalty = min(10.0, avg_whitespace_rate * 50.0 + mixed_case_ratio * 4.0)
-    outlier_penalty = min(10.0, avg_outlier_rate * 80.0)
-    pii_penalty = min(25.0, pii_col_ratio * 25.0 + total_pii_rate * 15.0)
+    dup_penalty = min(15.0, exact_duplicate_rate * 60.0)
+    empty_penalty = min(10.0, empty_row_rate * 40.0 + junk_col_ratio * 10.0)
+    drift_penalty = min(10.0, drift_event_count * 3.0)
+    hygiene_penalty = min(10.0, avg_whitespace_rate * 50.0 + mixed_case_ratio * 4.0 + cluster_col_ratio * 6.0)
+    outlier_penalty = min(12.0, avg_outlier_rate * 60.0 + avg_domain_err_rate * 80.0)
+    pii_penalty = min(22.0, pii_col_ratio * 22.0 + total_pii_rate * 12.0)
     type_penalty = min(10.0, type_mismatch_cols * 3.0)
 
     score = 100.0 - (
         null_penalty
         + disguised_penalty
         + dup_penalty
+        + empty_penalty
         + drift_penalty
         + hygiene_penalty
         + outlier_penalty
@@ -172,20 +347,20 @@ def _compact_fingerprint_to_budget(
     if len(encoded) <= max_bytes:
         return fp
 
-    # Pass 1 compaction: drop wide per-file column lists first.
     for fs in raw["fileSummaries"]:
         fs["columns"] = []
     if len(json.dumps(raw, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= max_bytes:
         return DatasetFingerprint.model_validate(raw)
 
-    # Pass 2 compaction: cap disguised null tokens and risk reasons per column.
     for col in raw["columns"]:
         col["disguisedNullTokens"] = col["disguisedNullTokens"][:5]
+        col["histogramBins"] = col["histogramBins"][:5]
         col["riskReasons"] = [r[:100] for r in col["riskReasons"][:3]]
     if len(json.dumps(raw, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= max_bytes:
         return DatasetFingerprint.model_validate(raw)
 
-    # Pass 3 compaction: cap file summaries to 25 while preserving totalFiles count.
+    for col in raw["columns"]:
+        col["histogramBins"] = []
     raw["fileSummaries"] = raw["fileSummaries"][:25]
     raw["schemaDrift"] = raw["schemaDrift"][:32]
     return DatasetFingerprint.model_validate(raw)
@@ -233,7 +408,6 @@ def _profile_column_pii(
     as_str = f"CAST({qcol} AS VARCHAR)"
     name_hints = detect_column_name_pii_types(col_name)
 
-    # Check non-DOB regexes unconditionally; check date_of_birth only when column name hints DOB.
     checked_types: list[PiiType] = [
         "email",
         "phone",
@@ -290,14 +464,14 @@ def _profile_column_pii(
     return signals[:7]
 
 
-def _compute_numeric_stats(
+def _compute_numeric_stats_and_histogram(
     conn: duckdb.DuckDBPyConnection,
     table_sql: str,
     col_name: str,
     *,
     is_typed_numeric: bool,
-) -> NumericStats | None:
-    """Compute out-of-core quantiles, skewness, and IQR outlier counts via DuckDB."""
+) -> tuple[NumericStats | None, list[HistogramBin]]:
+    """Compute out-of-core quantiles, skewness, IQR outliers, and 10 count-only histogram bins."""
     qcol = quote_ident_readonly(col_name)
     num_expr = f"CAST({qcol} AS DOUBLE)" if is_typed_numeric else safe_double_expr(qcol)
 
@@ -320,7 +494,7 @@ def _compute_numeric_stats(
         """
     ).fetchone()
     if row is None or int(row[0] or 0) == 0:
-        return None
+        return None, []
 
     cnt = int(row[0])
     min_v = _finite_or_none(row[1])
@@ -347,7 +521,37 @@ def _compute_numeric_stats(
         ).fetchone()
         outlier_count = int(out_row[0] or 0) if out_row else 0
 
-    return NumericStats(
+    histogram_bins: list[HistogramBin] = []
+    if cnt >= 2 and min_v is not None and max_v is not None and max_v > min_v:
+        num_bins = min(10, max(3, int(math.sqrt(cnt))))
+        width = (max_v - min_v) / num_bins
+        bin_rows = conn.execute(
+            f"""
+            WITH vals AS (
+                SELECT {num_expr} AS v
+                FROM {table_sql}
+                WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
+            )
+            SELECT
+                LEAST({num_bins - 1}, GREATEST(0, CAST(floor((v - ?) / ?) AS INTEGER))) AS b,
+                COUNT(*)::BIGINT AS c
+            FROM vals
+            GROUP BY 1
+            ORDER BY 1
+            """,
+            [min_v, width],
+        ).fetchall()
+        counts_by_bin = {int(r[0]): int(r[1]) for r in bin_rows}
+        for idx in range(num_bins):
+            histogram_bins.append(
+                HistogramBin(
+                    lower=round(min_v + idx * width, 4),
+                    upper=round(min_v + (idx + 1) * width, 4),
+                    count=counts_by_bin.get(idx, 0),
+                )
+            )
+
+    stats = NumericStats(
         min=min_v,
         p01=p01,
         p25=p25,
@@ -361,6 +565,41 @@ def _compute_numeric_stats(
         iqr_outlier_count=outlier_count,
         iqr_outlier_rate=round(min(1.0, outlier_count / cnt), 6),
     )
+    return stats, histogram_bins
+
+
+def _count_domain_invalids(
+    conn: duckdb.DuckDBPyConnection,
+    table_sql: str,
+    col_name: str,
+    constraint: DomainConstraint,
+    *,
+    is_typed_numeric: bool,
+    is_typed_date: bool,
+) -> int:
+    qcol = quote_ident_readonly(col_name)
+    if constraint == "not_future_date":
+        if is_typed_date:
+            d_expr = f"CAST({qcol} AS DATE)"
+        else:
+            trimmed = normalized_text_expr(qcol)
+            d_expr = f"CAST(COALESCE({_build_date_coalesce(trimmed, DATE_PATTERNS + TIMESTAMP_PATTERNS)}, TRY_CAST({trimmed} AS TIMESTAMP)) AS DATE)"
+        row = conn.execute(
+            f"SELECT COUNT(*)::BIGINT FROM {table_sql} WHERE {d_expr} IS NOT NULL AND {d_expr} > CURRENT_DATE"
+        ).fetchone()
+        return int(row[0] or 0) if row else 0
+
+    num_expr = f"CAST({qcol} AS DOUBLE)" if is_typed_numeric else safe_double_expr(qcol)
+    if constraint == "non_negative":
+        cond = f"{num_expr} < 0"
+    elif constraint == "age_0_120":
+        cond = f"({num_expr} < 0 OR {num_expr} > 120)"
+    else:  # percent_0_100
+        cond = f"({num_expr} < 0 OR {num_expr} > 100)"
+    row = conn.execute(
+        f"SELECT COUNT(*)::BIGINT FROM {table_sql} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr}) AND {cond}"
+    ).fetchone()
+    return int(row[0] or 0) if row else 0
 
 
 def profile_unified_table(
@@ -371,12 +610,13 @@ def profile_unified_table(
     presence_map: dict[str, int] | None = None,
     total_files: int = 1,
     drift_event_count: int = 0,
-) -> tuple[int, int, float, list[ColumnProfile], int, int, int, float]:
-    """Profile any DuckDB table/view (used for both Pass 1 before & Pass 3/4 after verification)."""
+) -> tuple[int, int, int, float, list[ColumnProfile], int, int, int, float]:
+    """Profile any DuckDB table/view (used for both Pass 1 before & Pass 5 after verification)."""
     desc_rows = conn.execute(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()
     col_names = [str(r[0]) for r in desc_rows]
     native_types = {str(r[0]): _normalize_duckdb_type(str(r[1])) for r in desc_rows}
 
+    # Count total rows, exact duplicates, and all-blank/disguised-null spacer rows.
     dup_row = conn.execute(
         f"""
         SELECT
@@ -389,6 +629,17 @@ def profile_unified_table(
     exact_dup_count = max(0, int(dup_row[1] or 0)) if dup_row else 0
     exact_dup_rate = round(min(1.0, exact_dup_count / total_rows), 6) if total_rows > 0 else 0.0
 
+    empty_row_count = 0
+    if total_rows > 0 and col_names:
+        empty_preds = [
+            f"NOT {_non_disguised_predicate(normalized_text_expr(quote_ident_readonly(c)))}"
+            for c in col_names
+        ]
+        erow = conn.execute(
+            f"SELECT COUNT(*)::BIGINT FROM {table_sql} WHERE {' AND '.join(empty_preds)}"
+        ).fetchone()
+        empty_row_count = int(erow[0] or 0) if erow else 0
+
     profiles: list[ColumnProfile] = []
     anomalies_count = 0
     pii_column_count = 0
@@ -397,33 +648,39 @@ def profile_unified_table(
     for col in col_names:
         qcol = quote_ident_readonly(col)
         as_str = f"CAST({qcol} AS VARCHAR)"
-        trimmed = f"trim({as_str})"
+        trimmed = normalized_text_expr(qcol)
+        lower_trimmed = f"lower({trimmed})"
         valid_pred = _non_disguised_predicate(trimmed)
         native_type = native_types.get(col, "VARCHAR")
         inferred_type = column_types.get(col, native_type)
         is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
+        is_typed_date = native_type in ("DATE", "TIMESTAMP")
 
-        # Core single-pass column statistics + disguised null dictionary counts.
+        # Case-insensitive disguised null dictionary counts (zero raw values returned).
         token_agg_sqls = [
             f"COUNT(*) FILTER (WHERE {as_str} = '')::BIGINT",
             f"COUNT(*) FILTER (WHERE {as_str} <> '' AND {trimmed} = '')::BIGINT",
         ]
         token_params: list[str] = []
-        for tok in _TRIMMED_DISGUISED_TOKENS:
-            token_agg_sqls.append(f"COUNT(*) FILTER (WHERE {trimmed} = ?)::BIGINT")
-            token_params.append(tok)
+        for low_tok in LOWER_DISGUISED_NULL_TOKENS:
+            token_agg_sqls.append(f"COUNT(*) FILTER (WHERE {lower_trimmed} = ?)::BIGINT")
+            token_params.append(low_tok)
 
         date_coalesce = _build_date_coalesce(trimmed, DATE_PATTERNS)
         ts_coalesce = _build_date_coalesce(trimmed, TIMESTAMP_PATTERNS)
+        key_coll_expr = f"lower(regexp_replace({trimmed}, '[^A-Za-z0-9]+', '', 'g'))"
 
         stats_row = conn.execute(
             f"""
             SELECT
                 COUNT(*) FILTER (WHERE {qcol} IS NULL)::BIGINT,
                 approx_count_distinct({qcol})::BIGINT,
-                COUNT(*) FILTER (WHERE {qcol} IS NOT NULL AND {as_str} <> '' AND {trimmed} <> '' AND {as_str} <> {trimmed})::BIGINT,
+                COUNT(*) FILTER (
+                    WHERE {qcol} IS NOT NULL AND {as_str} <> '' AND {trimmed} <> '' AND {as_str} <> {trimmed}
+                )::BIGINT,
                 COUNT(DISTINCT {trimmed}) FILTER (WHERE {valid_pred})::BIGINT,
-                COUNT(DISTINCT lower({trimmed})) FILTER (WHERE {valid_pred})::BIGINT,
+                COUNT(DISTINCT {lower_trimmed}) FILTER (WHERE {valid_pred})::BIGINT,
+                COUNT(DISTINCT {key_coll_expr}) FILTER (WHERE {valid_pred} AND {key_coll_expr} <> '')::BIGINT,
                 MIN(length({as_str})) FILTER (WHERE {qcol} IS NOT NULL),
                 MAX(length({as_str})) FILTER (WHERE {qcol} IS NOT NULL),
                 COUNT(*) FILTER (WHERE {valid_pred})::BIGINT,
@@ -444,24 +701,26 @@ def profile_unified_table(
         whitespace_issues = int(stats_row[2] or 0)
         distinct_trimmed = int(stats_row[3] or 0)
         distinct_lower = int(stats_row[4] or 0)
-        min_len = int(stats_row[5]) if stats_row[5] is not None else None
-        max_len = int(stats_row[6]) if stats_row[6] is not None else None
-        valid_count = int(stats_row[7] or 0)
-        bool_hits = int(stats_row[8] or 0)
-        int_hits = int(stats_row[9] or 0)
-        double_hits = int(stats_row[10] or 0)
-        date_hits = int(stats_row[11] or 0)
-        ts_hits = int(stats_row[12] or 0)
+        distinct_key_coll = int(stats_row[5] or 0)
+        min_len = int(stats_row[6]) if stats_row[6] is not None else None
+        max_len = int(stats_row[7]) if stats_row[7] is not None else None
+        valid_count = int(stats_row[8] or 0)
+        bool_hits = int(stats_row[9] or 0)
+        int_hits = int(stats_row[10] or 0)
+        double_hits = int(stats_row[11] or 0)
+        date_hits = int(stats_row[12] or 0)
+        ts_hits = int(stats_row[13] or 0)
 
-        token_counts_raw = stats_row[13:]
-        all_tokens_ordered = ("", " ") + _TRIMMED_DISGUISED_TOKENS
+        token_counts_raw = stats_row[14:]
+        all_keys_ordered = ("", " ") + LOWER_DISGUISED_NULL_TOKENS
         disguised_items: list[DisguisedNullCount] = []
         disguised_total = 0
-        for tok, cnt_raw in zip(all_tokens_ordered, token_counts_raw):
+        for key_tok, cnt_raw in zip(all_keys_ordered, token_counts_raw):
             cnt = int(cnt_raw or 0)
             if cnt > 0:
+                canonical = key_tok if key_tok in ("", " ") else _CANONICAL_TOKEN_BY_LOWER[key_tok]
                 disguised_total += cnt
-                disguised_items.append(DisguisedNullCount(token=tok, count=cnt))
+                disguised_items.append(DisguisedNullCount(token=canonical, count=cnt))  # type: ignore[arg-type]
         disguised_items.sort(key=lambda item: item.count, reverse=True)
         disguised_items = disguised_items[:12]
 
@@ -484,20 +743,35 @@ def profile_unified_table(
                 if suggested_type == inferred_type:
                     suggested_type = None
 
+        effective_type = suggested_type or col_inferred
         pii_signals = _profile_column_pii(conn, table_sql, col, total_rows)
         if pii_signals:
             pii_column_count += 1
             total_pii_matches += sum(s.match_count for s in pii_signals)
 
-        # Numeric statistics if column is numeric or strongly numeric candidate.
+        # Numeric statistics & 10-bin histogram (count-only, zero raw values).
         numeric_stats: NumericStats | None = None
+        histogram_bins: list[HistogramBin] = []
         if is_typed_numeric or suggested_type in ("BIGINT", "DOUBLE") or (
             not is_sensitive_identifier_column(col)
             and valid_count >= 4
             and double_hits / max(1, valid_count) >= 0.80
         ):
-            numeric_stats = _compute_numeric_stats(
+            numeric_stats, histogram_bins = _compute_numeric_stats_and_histogram(
                 conn, table_sql, col, is_typed_numeric=is_typed_numeric
+            )
+
+        # Domain-invalid error count (separate from valid IQR extremes).
+        domain_invalid_count = 0
+        domain_constraint = detect_domain_constraint(col, effective_type)
+        if domain_constraint is not None and not pii_signals:
+            domain_invalid_count = _count_domain_invalids(
+                conn,
+                table_sql,
+                col,
+                domain_constraint,
+                is_typed_numeric=is_typed_numeric,
+                is_typed_date=is_typed_date,
             )
 
         null_rate = round(min(1.0, null_count / total_rows), 6) if total_rows > 0 else 0.0
@@ -505,16 +779,60 @@ def profile_unified_table(
             round(min(1.0, approx_distinct / total_rows), 6) if total_rows > 0 else 0.0
         )
 
-        # Avoid flagging mixed case on emails, API keys, numeric/date columns.
+        # Dominant category concentration for bias/imbalance flags (count-only, no label leaked).
+        dominant_value_share: float | None = None
+        if (
+            not pii_signals
+            and effective_type == "VARCHAR"
+            and valid_count >= 10
+            and 1 <= distinct_trimmed <= 30
+        ):
+            top_cnt_row = conn.execute(
+                f"""
+                SELECT MAX(c)::BIGINT FROM (
+                    SELECT COUNT(*)::BIGINT AS c
+                    FROM {table_sql}
+                    WHERE {valid_pred}
+                    GROUP BY {lower_trimmed}
+                )
+                """
+            ).fetchone()
+            if top_cnt_row and top_cnt_row[0]:
+                dominant_value_share = round(min(1.0, int(top_cnt_row[0]) / valid_count), 4)
+
         pii_types_here = {s.pii_type for s in pii_signals}
-        skip_case = bool(
-            pii_types_here & {"email", "api_key", "ssn", "credit_card", "ip_address"}
-        ) or suggested_type in ("BIGINT", "DOUBLE", "DATE", "TIMESTAMP") or native_type != "VARCHAR"
+        skip_case = (
+            bool(pii_types_here & {"email", "api_key", "ssn", "credit_card", "ip_address"})
+            or effective_type in ("BIGINT", "DOUBLE", "DATE", "TIMESTAMP", "BOOLEAN")
+        )
         mixed_case_likelihood = (not skip_case) and (distinct_trimmed > distinct_lower)
+        clusterable_variant_count = (
+            0
+            if (skip_case or distinct_key_coll == 0 or distinct_trimmed > 500)
+            else max(0, distinct_trimmed - distinct_key_coll)
+        )
+
+        # Empty/junk column detection (all-null/sparse >= 95%, Unnamed:*, or constant single value).
+        col_lower = col.strip().lower()
+        effective_missing_rate = (null_count + disguised_total) / total_rows if total_rows > 0 else 0.0
+        is_empty_or_junk = (
+            col_lower.startswith("unnamed:")
+            or col_lower.startswith("unnamed ")
+            or (total_rows > 0 and effective_missing_rate >= 0.95)
+            or (total_rows >= 10 and valid_count > 0 and distinct_trimmed <= 1)
+        )
+
+        # Primary key candidate detection for key-based deduplication.
+        col_tokens = _header_tokens(col)
+        is_key_candidate = (
+            bool(col_tokens & _KEY_TOKENS)
+            and valid_count >= 5
+            and 0.70 <= (distinct_trimmed / max(1, valid_count)) < 1.0
+        )
 
         # Risk classification & anomaly counting.
         risk_reasons: list[str] = []
-        risk_rank = 0  # 0=low, 1=medium, 2=high, 3=critical
+        risk_rank = 0
 
         def bump(rank: int, reason: str) -> None:
             nonlocal risk_rank
@@ -533,28 +851,46 @@ def profile_unified_table(
                 bump(1, f"PII column name heuristic ({top_pii})")
             anomalies_count += sum(max(1, s.match_count) for s in pii_signals)
 
+        if is_empty_or_junk:
+            bump(2, "Empty, sparse (>=95% missing), constant, or Unnamed index column")
+            anomalies_count += 1
+
         if disguised_total > 0:
-            bump(2 if disguised_total / max(1, total_rows) >= 0.05 else 1, f"{disguised_total} disguised null token(s)")
+            bump(
+                2 if disguised_total / max(1, total_rows) >= 0.05 else 1,
+                f"{disguised_total} disguised null token(s)",
+            )
             anomalies_count += disguised_total
 
+        if domain_invalid_count > 0:
+            bump(2, f"{domain_invalid_count} domain-invalid value(s) ({domain_constraint})")
+            anomalies_count += domain_invalid_count
+
         if whitespace_issues > 0:
-            bump(1, f"{whitespace_issues} leading/trailing whitespace value(s)")
+            bump(1, f"{whitespace_issues} whitespace/control-char value(s)")
             anomalies_count += whitespace_issues
 
         if mixed_case_likelihood:
             bump(1, "Inconsistent casing across distinct values")
             anomalies_count += 1
 
+        if clusterable_variant_count > 0:
+            bump(1, f"{clusterable_variant_count} spelling/punctuation variant(s) clusterable")
+            anomalies_count += clusterable_variant_count
+
         if suggested_type and suggested_type != col_inferred:
             bump(1, f"Stored as {col_inferred}, suggested cast to {suggested_type}")
             anomalies_count += 1
 
-        if numeric_stats and numeric_stats.iqr_outlier_count > 0:
+        if numeric_stats and numeric_stats.iqr_outlier_count > 0 and not is_non_continuous_numeric_column(col):
             bump(
                 2 if numeric_stats.iqr_outlier_rate >= 0.05 else 1,
                 f"{numeric_stats.iqr_outlier_count} numeric IQR outlier(s)",
             )
             anomalies_count += numeric_stats.iqr_outlier_count
+
+        if dominant_value_share is not None and dominant_value_share >= 0.85:
+            bump(1, f"High class imbalance / bias ({dominant_value_share * 100:.0f}% dominant value)")
 
         if null_rate >= 0.30:
             bump(2, f"High null rate ({null_rate * 100:.1f}%)")
@@ -584,6 +920,12 @@ def profile_unified_table(
                 min_length=min_len,
                 max_length=max_len,
                 numeric_stats=numeric_stats,
+                histogram_bins=histogram_bins,
+                domain_invalid_count=domain_invalid_count,
+                clusterable_variant_count=clusterable_variant_count,
+                dominant_value_share=dominant_value_share,
+                is_key_candidate=is_key_candidate,
+                is_empty_or_junk=is_empty_or_junk,
                 pii_signals=pii_signals,
                 risk_level=risk_level_map[risk_rank],
                 risk_reasons=risk_reasons,
@@ -596,11 +938,13 @@ def profile_unified_table(
         drift_event_count=drift_event_count,
         total_rows=total_rows,
         total_pii_matches=total_pii_matches,
+        empty_row_count=empty_row_count,
     )
-    anomalies_count += exact_dup_count + drift_event_count
+    anomalies_count += exact_dup_count + empty_row_count + drift_event_count
 
     return (
         total_rows,
+        empty_row_count,
         exact_dup_count,
         exact_dup_rate,
         profiles,
@@ -619,7 +963,7 @@ def build_unified_raw_view(
     view_name: str = "unified_raw",
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> tuple[list[FileSummaryStats], list[SchemaDriftEvent], dict[str, int], dict[str, str]]:
-    """Inspect every file individually, compute schema drift, and register unified VARCHAR view."""
+    """Inspect every file individually, strip UTF-8 BOM from headers, compute drift, and union."""
     file_summaries: list[FileSummaryStats] = []
     per_file_columns: list[tuple[InputManifestFile, list[str]]] = []
     col_presence: Counter[str] = Counter()
@@ -635,32 +979,35 @@ def build_unified_raw_view(
         conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {raw_reader}")
 
         desc = conn.execute(f"DESCRIBE SELECT * FROM {temp_view}").fetchall()
-        cols = [str(r[0]) for r in desc]
+        raw_cols = [str(r[0]) for r in desc]
+        # Strip invisible UTF-8 BOM from column headers only; keep raw text intact for Phase 2 rename_column.
+        clean_cols = [c.replace("\ufeff", "").strip() or f"col_{ci + 1}" for ci, c in enumerate(raw_cols)]
         row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
         row_cnt = int(row_cnt_res[0] or 0) if row_cnt_res else 0
 
-        # Detect each file's natural column types for cross-file type_mismatch drift detection.
         if f.file_format in ("csv", "tsv"):
             try:
                 typed_reader = build_reader_sql(uri, f.file_format, all_varchar=False)
                 typed_desc = conn.execute(f"DESCRIBE SELECT * FROM {typed_reader}").fetchall()
-                file_types = {str(r[0]): _normalize_duckdb_type(str(r[1])) for r in typed_desc}
+                file_types = {
+                    str(r[0]).replace("\ufeff", "").strip() or f"col_{ci + 1}": _normalize_duckdb_type(str(r[1]))
+                    for ci, r in enumerate(typed_desc)
+                }
             except duckdb.Error:
-                file_types = {c: "VARCHAR" for c in cols}
+                file_types = {c: "VARCHAR" for c in clean_cols}
         else:
-            file_types = {str(r[0]): _normalize_duckdb_type(str(r[1])) for r in desc}
+            file_types = {clean_cols[ci]: _normalize_duckdb_type(str(r[1])) for ci, r in enumerate(desc)}
 
-        for col in cols:
+        for col in clean_cols:
             col_presence[col] += 1
             norm_t = file_types.get(col, "VARCHAR")
             col_observed_types.setdefault(col, set()).add(norm_t)
             col_type_files.setdefault(col, []).append(f.relative_path[:120])
 
-        # Cast every column to VARCHAR in the unified staging view so heterogeneous formats union cleanly.
-        if cols:
+        if raw_cols:
             projected = ", ".join(
-                f"CAST({quote_ident_readonly(c)} AS VARCHAR) AS {quote_ident_readonly(c)}"
-                for c in cols
+                f"CAST({quote_ident_readonly(raw_c)} AS VARCHAR) AS {quote_ident_readonly(clean_c)}"
+                for raw_c, clean_c in zip(raw_cols, clean_cols)
             )
             union_selects.append(f"SELECT {projected} FROM {temp_view}")
 
@@ -671,11 +1018,11 @@ def build_unified_raw_view(
                 format=f.file_format,
                 size_bytes=f.size_bytes,
                 row_count=row_cnt,
-                column_count=len(cols),
-                columns=[c[:128] for c in cols[:256]],
+                column_count=len(clean_cols),
+                columns=[c[:128] for c in clean_cols[:256]],
             )
         )
-        per_file_columns.append((f, cols))
+        per_file_columns.append((f, clean_cols))
 
         if progress_cb and (idx == 0 or idx == total_files - 1 or (idx + 1) % max(1, total_files // 5) == 0):
             pct = 10 + int(((idx + 1) / max(1, total_files)) * 30)
@@ -687,7 +1034,6 @@ def build_unified_raw_view(
     union_sql = " UNION ALL BY NAME ".join(union_selects)
     conn.execute(f"CREATE OR REPLACE TEMP VIEW {view_name} AS {union_sql}")
 
-    # Compute cross-file SchemaDriftEvents.
     drift_events: list[SchemaDriftEvent] = []
     if total_files > 1:
         majority_threshold = math.ceil(total_files / 2)
@@ -769,10 +1115,11 @@ def run_pass1_profile(
     )
 
     if progress_cb:
-        progress_cb(55, "profiling", "Computing global statistics, quantiles, duplicates, and regex PII signals")
+        progress_cb(55, "profiling", "Computing global statistics, distributions, domain checks, and regex PII signals")
 
     (
         total_rows,
+        empty_row_count,
         exact_dup_count,
         exact_dup_rate,
         columns,
@@ -789,7 +1136,6 @@ def run_pass1_profile(
         drift_event_count=len(drift_events),
     )
 
-    # Note: unified columns may be truncated by contract max 256.
     total_bytes = sum(f.size_bytes for f in files)
     fp = DatasetFingerprint(
         schema_version="1.0",
@@ -799,6 +1145,7 @@ def run_pass1_profile(
         unified_column_count=len(columns),
         total_files=len(files),
         total_bytes=total_bytes,
+        empty_row_count=empty_row_count,
         exact_duplicate_row_count=exact_dup_count,
         exact_duplicate_rate=exact_dup_rate,
         quality_score_before=quality_score_before,

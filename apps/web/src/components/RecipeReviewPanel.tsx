@@ -26,7 +26,74 @@ const PII_STRATEGIES = [
   { value: "nullify", label: "Nullify values" },
 ] as const;
 
+const IMPUTE_STRATEGIES = [
+  { value: "median", label: "Median" },
+  { value: "mean", label: "Mean" },
+  { value: "mode", label: "Mode (most frequent)" },
+  { value: "group_median", label: "Group median" },
+  { value: "group_mean", label: "Group mean" },
+  { value: "constant", label: "Constant value" },
+  { value: "drop_row", label: "Drop row" },
+] as const;
+
+const INVALID_ACTIONS = [
+  { value: "nullify", label: "Nullify invalid values" },
+  { value: "drop_row", label: "Drop invalid rows" },
+] as const;
+
+const SCALE_METHODS = [
+  { value: "minmax", label: "Min-Max (0–1)" },
+  { value: "zscore", label: "Z-score (mean 0, std 1)" },
+] as const;
+
+const BIN_STRATEGIES = [
+  { value: "quantile", label: "Quantile" },
+  { value: "equal_width", label: "Equal width" },
+] as const;
+
 const IQR_MULTIPLIERS = [1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0] as const;
+
+type PhaseKey = "phase2" | "phase3" | "privacy" | "phase4";
+
+const PHASE_SECTIONS: ReadonlyArray<{
+  key: PhaseKey;
+  title: string;
+  subtitle: string;
+}> = [
+  {
+    key: "phase2",
+    title: "Phase 2 · Structural & Schema Prep",
+    subtitle: "Drop junk columns, remove blank spacer rows, and normalize column headers.",
+  },
+  {
+    key: "phase3",
+    title: "Phase 3 · Core Cleaning",
+    subtitle: "Trim whitespace, nullify disguised nulls, cast types, cluster typos, resolve outliers, impute missing values, and deduplicate.",
+  },
+  {
+    key: "privacy",
+    title: "Privacy & PII Masking",
+    subtitle: "Hash, redact, mask, or nullify detected PII before publishing outputs.",
+  },
+  {
+    key: "phase4",
+    title: "Phase 4 · ML Preprocessing (Optional)",
+    subtitle: "Off by default for BI/reporting. Enable scaling, binning, or one-hot encoding for modeling.",
+  },
+];
+
+function getRulePhase(rule: CleaningRule): PhaseKey {
+  if (rule.category === "structural" || rule.op === "drop_empty_rows" || rule.op === "drop_column" || rule.op === "rename_column") {
+    return "phase2";
+  }
+  if (rule.category === "privacy" || rule.op === "mask_pii") {
+    return "privacy";
+  }
+  if (rule.category === "ml_prep" || rule.op === "scale_numeric" || rule.op === "bin_numeric" || rule.op === "encode_onehot") {
+    return "phase4";
+  }
+  return "phase3";
+}
 
 function severityVariant(
   severity: CleaningRule["severity"],
@@ -78,10 +145,24 @@ export function RecipeReviewPanel({
   approveError,
 }: RecipeReviewPanelProps) {
   const enabledCount = rules.filter((r) => r.enabled).length;
+  const phase4Rules = rules.filter((r) => getRulePhase(r) === "phase4");
+  const allPhase4Enabled =
+    phase4Rules.length > 0 && phase4Rules.every((r) => r.enabled);
 
   const updateRule = (ruleId: string, updater: (rule: CleaningRule) => CleaningRule) => {
     onChangeRules(rules.map((r) => (r.id === ruleId ? updater(r) : r)));
   };
+
+  const setAllPhase4 = (enabled: boolean) => {
+    onChangeRules(
+      rules.map((r) => (getRulePhase(r) === "phase4" ? { ...r, enabled } : r)),
+    );
+  };
+
+  const groupedPhases = PHASE_SECTIONS.map((section) => ({
+    ...section,
+    items: rules.filter((r) => getRulePhase(r) === section.key),
+  })).filter((section) => section.items.length > 0);
 
   return (
     <Card className="overflow-hidden">
@@ -110,7 +191,7 @@ export function RecipeReviewPanel({
             {llmModel ? ` (${llmModel})` : ""} · {formatCount(enabledCount)} of{" "}
             {formatCount(rules.length)} rules enabled · Output:{" "}
             <span className="font-mono">
-              {recipe.outputFormat} ({recipe.outputCompression})
+              {recipe.outputFormat} ({recipe.outputCompression}) + CSV + ZIP bundle
             </span>
           </p>
         </div>
@@ -148,164 +229,371 @@ export function RecipeReviewPanel({
           </p>
         </div>
       ) : (
-        <ul className="divide-y divide-border/70">
-          {rules.map((rule) => {
-            const target = getRuleTarget(rule);
+        <div className="divide-y divide-border">
+          {groupedPhases.map((section) => {
+            const sectionEnabled = section.items.filter((r) => r.enabled).length;
             return (
-              <li
-                key={rule.id}
-                className={cn(
-                  "px-5 py-4 sm:px-6 transition-opacity",
-                  !rule.enabled && "opacity-60",
-                )}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-4">
-                  <div className="min-w-0 flex-1 space-y-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs font-medium rounded-md bg-surface-muted px-2 py-0.5 text-ink">
-                        {rule.op}
+              <section key={section.key} aria-label={section.title}>
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-muted/45 px-5 py-3 sm:px-6">
+                  <div>
+                    <h3 className="text-xs font-semibold uppercase tracking-wide text-ink">
+                      {section.title}{" "}
+                      <span className="ml-1 font-normal text-ink-muted tabular-nums">
+                        ({formatCount(sectionEnabled)}/{formatCount(section.items.length)} enabled)
                       </span>
-                      {target && (
-                        <span className="font-mono text-xs text-accent-text">
-                          {target}
-                        </span>
-                      )}
-                      <Badge variant="neutral">{rule.category}</Badge>
-                      <Badge variant={severityVariant(rule.severity)}>
-                        {rule.severity}
-                      </Badge>
-                      {rule.estimatedRowsAffected !== null && (
-                        <span className="text-xs text-ink-muted tabular-nums">
-                          ~{formatCount(rule.estimatedRowsAffected)} rows
-                        </span>
-                      )}
-                    </div>
-
-                    <p className="text-sm text-ink leading-relaxed max-w-3xl">
-                      {rule.rationale}
-                    </p>
-
-                    {/* Rule-specific safe inline parameter editors */}
-                    {rule.op === "mask_pii" && (
-                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                        <label
-                          htmlFor={`pii-strategy-${rule.id}`}
-                          className="text-xs text-ink-muted"
-                        >
-                          Masking strategy ({rule.piiType.replace(/_/g, " ")})
-                        </label>
-                        <select
-                          id={`pii-strategy-${rule.id}`}
-                          value={rule.strategy}
-                          disabled={!editable || !rule.enabled || approving}
-                          onChange={(e) => {
-                            const nextStrategy = e.target.value as typeof rule.strategy;
-                            updateRule(rule.id, (prev) =>
-                              prev.op === "mask_pii"
-                                ? { ...prev, strategy: nextStrategy }
-                                : prev,
-                            );
-                          }}
-                          className="min-h-10 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
-                        >
-                          {PII_STRATEGIES.map((s) => (
-                            <option key={s.value} value={s.value}>
-                              {s.label}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    )}
-
-                    {(rule.op === "clip_outliers_iqr" ||
-                      rule.op === "filter_outlier_iqr") && (
-                      <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                        <label
-                          htmlFor={`iqr-mult-${rule.id}`}
-                          className="text-xs text-ink-muted"
-                        >
-                          IQR fence multiplier
-                        </label>
-                        <select
-                          id={`iqr-mult-${rule.id}`}
-                          value={String(rule.multiplier)}
-                          disabled={!editable || !rule.enabled || approving}
-                          onChange={(e) => {
-                            const mult = Number(e.target.value);
-                            if (!Number.isFinite(mult)) return;
-                            updateRule(rule.id, (prev) =>
-                              prev.op === "clip_outliers_iqr" ||
-                              prev.op === "filter_outlier_iqr"
-                                ? { ...prev, multiplier: mult }
-                                : prev,
-                            );
-                          }}
-                          className="min-h-10 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
-                        >
-                          {Array.from(
-                            new Set<number>([...IQR_MULTIPLIERS, rule.multiplier]),
-                          )
-                            .sort((a, b) => a - b)
-                            .map((m) => (
-                              <option key={m} value={String(m)}>
-                                {m.toFixed(1)}× IQR
-                              </option>
-                            ))}
-                        </select>
-                      </div>
-                    )}
-
-                    {rule.op === "normalize_disguised_nulls" && (
-                      <p className="text-xs text-ink-muted">
-                        Tokens:{" "}
-                        <span className="font-mono text-ink">
-                          {rule.tokens
-                            .map((t) => (t === "" ? '""' : `"${t}"`))
-                            .join(", ")}
-                        </span>
-                      </p>
-                    )}
-
-                    {rule.op === "cast_type" && (
-                      <p className="text-xs text-ink-muted">
-                        Target type:{" "}
-                        <span className="font-mono text-ink">
-                          {rule.targetType}
-                        </span>
-                      </p>
-                    )}
-
-                    {rule.op === "rename_column" && (
-                      <p className="text-xs text-ink-muted">
-                        Rename to:{" "}
-                        <span className="font-mono text-ink">
-                          {rule.newName}
-                        </span>
-                      </p>
-                    )}
+                    </h3>
+                    <p className="text-xs text-ink-muted">{section.subtitle}</p>
                   </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    <span className="text-xs text-ink-muted">
-                      {rule.enabled ? "Enabled" : "Skipped"}
-                    </span>
-                    <Switch
-                      checked={rule.enabled}
-                      disabled={!editable || approving}
-                      aria-label={`${rule.enabled ? "Disable" : "Enable"} rule ${rule.op}`}
-                      onCheckedChange={(checked) =>
-                        updateRule(rule.id, (prev) => ({
-                          ...prev,
-                          enabled: checked,
-                        }))
-                      }
-                    />
-                  </div>
+                  {section.key === "phase4" && editable && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={approving}
+                      onClick={() => setAllPhase4(!allPhase4Enabled)}
+                      className="min-h-10 sm:min-h-8"
+                    >
+                      {allPhase4Enabled ? "Disable all Phase 4" : "Enable all Phase 4"}
+                    </Button>
+                  )}
                 </div>
-              </li>
+                <ul className="divide-y divide-border/70">
+                  {section.items.map((rule) => {
+                    const target = getRuleTarget(rule);
+                    return (
+                      <li
+                        key={rule.id}
+                        className={cn(
+                          "px-5 py-4 sm:px-6 transition-opacity",
+                          !rule.enabled && "opacity-60",
+                        )}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                          <div className="min-w-0 flex-1 space-y-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-xs font-medium rounded-md bg-surface-muted px-2 py-0.5 text-ink">
+                                {rule.op}
+                              </span>
+                              {target && (
+                                <span className="font-mono text-xs text-accent-text">
+                                  {target}
+                                </span>
+                              )}
+                              <Badge variant="neutral">{rule.category}</Badge>
+                              <Badge variant={severityVariant(rule.severity)}>
+                                {rule.severity}
+                              </Badge>
+                              {rule.estimatedRowsAffected !== null && (
+                                <span className="text-xs text-ink-muted tabular-nums">
+                                  ~{formatCount(rule.estimatedRowsAffected)} rows
+                                </span>
+                              )}
+                            </div>
+
+                            <p className="text-sm text-ink leading-relaxed max-w-3xl">
+                              {rule.rationale}
+                            </p>
+
+                            {/* Rule-specific safe inline parameter editors */}
+                            {rule.op === "mask_pii" && (
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <label
+                                  htmlFor={`pii-strategy-${rule.id}`}
+                                  className="text-xs text-ink-muted"
+                                >
+                                  Masking strategy ({rule.piiType.replace(/_/g, " ")})
+                                </label>
+                                <select
+                                  id={`pii-strategy-${rule.id}`}
+                                  value={rule.strategy}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const nextStrategy = e.target.value as typeof rule.strategy;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "mask_pii"
+                                        ? { ...prev, strategy: nextStrategy }
+                                        : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {PII_STRATEGIES.map((s) => (
+                                    <option key={s.value} value={s.value}>
+                                      {s.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {rule.op === "impute_missing" && (
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <label
+                                  htmlFor={`impute-strategy-${rule.id}`}
+                                  className="text-xs text-ink-muted"
+                                >
+                                  Imputation strategy
+                                </label>
+                                <select
+                                  id={`impute-strategy-${rule.id}`}
+                                  value={rule.strategy}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const nextStrategy = e.target.value as typeof rule.strategy;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "impute_missing"
+                                        ? { ...prev, strategy: nextStrategy }
+                                        : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {IMPUTE_STRATEGIES.map((s) => (
+                                    <option key={s.value} value={s.value}>
+                                      {s.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                {rule.groupBy && (
+                                  <span className="text-xs text-ink-muted">
+                                    Group by: <span className="font-mono text-ink">{rule.groupBy}</span>
+                                  </span>
+                                )}
+                                {rule.constantValue !== undefined && (
+                                  <span className="text-xs text-ink-muted">
+                                    Fill value: <span className="font-mono text-ink">{String(rule.constantValue)}</span>
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            {rule.op === "resolve_invalid_values" && (
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <span className="text-xs text-ink-muted">
+                                  Constraint:{" "}
+                                  <span className="font-mono text-ink">{rule.constraint}</span>
+                                </span>
+                                <label
+                                  htmlFor={`invalid-action-${rule.id}`}
+                                  className="text-xs text-ink-muted"
+                                >
+                                  Action
+                                </label>
+                                <select
+                                  id={`invalid-action-${rule.id}`}
+                                  value={rule.action}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const nextAction = e.target.value as typeof rule.action;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "resolve_invalid_values"
+                                        ? { ...prev, action: nextAction }
+                                        : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {INVALID_ACTIONS.map((s) => (
+                                    <option key={s.value} value={s.value}>
+                                      {s.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {rule.op === "scale_numeric" && (
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <label
+                                  htmlFor={`scale-method-${rule.id}`}
+                                  className="text-xs text-ink-muted"
+                                >
+                                  Scaling method
+                                </label>
+                                <select
+                                  id={`scale-method-${rule.id}`}
+                                  value={rule.method}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const nextMethod = e.target.value as typeof rule.method;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "scale_numeric"
+                                        ? { ...prev, method: nextMethod }
+                                        : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {SCALE_METHODS.map((s) => (
+                                    <option key={s.value} value={s.value}>
+                                      {s.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {rule.op === "bin_numeric" && (
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <label
+                                  htmlFor={`bin-strategy-${rule.id}`}
+                                  className="text-xs text-ink-muted"
+                                >
+                                  Binning
+                                </label>
+                                <select
+                                  id={`bin-strategy-${rule.id}`}
+                                  value={rule.strategy}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const nextStrategy = e.target.value as typeof rule.strategy;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "bin_numeric"
+                                        ? { ...prev, strategy: nextStrategy }
+                                        : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {BIN_STRATEGIES.map((s) => (
+                                    <option key={s.value} value={s.value}>
+                                      {s.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <select
+                                  aria-label={`Bin count for ${rule.column}`}
+                                  value={String(rule.bins)}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const bins = Number(e.target.value);
+                                    if (!Number.isInteger(bins)) return;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "bin_numeric" ? { ...prev, bins } : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {[3, 4, 5].map((n) => (
+                                    <option key={n} value={String(n)}>
+                                      {n} bins
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {rule.op === "encode_onehot" && (
+                              <p className="text-xs text-ink-muted tabular-nums">
+                                Max categories:{" "}
+                                <span className="font-mono text-ink">{rule.maxCategories}</span>
+                              </p>
+                            )}
+
+                            {(rule.op === "clip_outliers_iqr" ||
+                              rule.op === "filter_outlier_iqr") && (
+                              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                                <label
+                                  htmlFor={`iqr-mult-${rule.id}`}
+                                  className="text-xs text-ink-muted"
+                                >
+                                  IQR fence multiplier
+                                </label>
+                                <select
+                                  id={`iqr-mult-${rule.id}`}
+                                  value={String(rule.multiplier)}
+                                  disabled={!editable || !rule.enabled || approving}
+                                  onChange={(e) => {
+                                    const mult = Number(e.target.value);
+                                    if (!Number.isFinite(mult)) return;
+                                    updateRule(rule.id, (prev) =>
+                                      prev.op === "clip_outliers_iqr" ||
+                                      prev.op === "filter_outlier_iqr"
+                                        ? { ...prev, multiplier: mult }
+                                        : prev,
+                                    );
+                                  }}
+                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
+                                >
+                                  {Array.from(
+                                    new Set<number>([...IQR_MULTIPLIERS, rule.multiplier]),
+                                  )
+                                    .sort((a, b) => a - b)
+                                    .map((m) => (
+                                      <option key={m} value={String(m)}>
+                                        {m.toFixed(1)}× IQR
+                                      </option>
+                                    ))}
+                                </select>
+                              </div>
+                            )}
+
+                            {rule.op === "normalize_disguised_nulls" && (
+                              <p className="text-xs text-ink-muted">
+                                Tokens:{" "}
+                                <span className="font-mono text-ink">
+                                  {rule.tokens
+                                    .map((t) => (t === "" ? '""' : `"${t}"`))
+                                    .join(", ")}
+                                </span>
+                              </p>
+                            )}
+
+                            {rule.op === "cast_type" && (
+                              <p className="text-xs text-ink-muted">
+                                Target type:{" "}
+                                <span className="font-mono text-ink">
+                                  {rule.targetType}
+                                </span>
+                              </p>
+                            )}
+
+                            {rule.op === "rename_column" && (
+                              <p className="text-xs text-ink-muted">
+                                Rename to:{" "}
+                                <span className="font-mono text-ink">
+                                  {rule.newName}
+                                </span>
+                              </p>
+                            )}
+
+                            {rule.op === "deduplicate_by_keys" && (
+                              <p className="text-xs text-ink-muted">
+                                Keep <span className="font-mono text-ink">{rule.keep}</span>
+                                {rule.orderBy ? (
+                                  <>
+                                    {" "}ordered by{" "}
+                                    <span className="font-mono text-ink">{rule.orderBy}</span>
+                                  </>
+                                ) : null}
+                              </p>
+                            )}
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="text-xs text-ink-muted">
+                              {rule.enabled ? "Enabled" : "Skipped"}
+                            </span>
+                            <Switch
+                              checked={rule.enabled}
+                              disabled={!editable || approving}
+                              aria-label={`${rule.enabled ? "Disable" : "Enable"} rule ${rule.op}`}
+                              onCheckedChange={(checked) =>
+                                updateRule(rule.id, (prev) => ({
+                                  ...prev,
+                                  enabled: checked,
+                                }))
+                              }
+                            />
+                          </div>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
             );
           })}
-        </ul>
+        </div>
       )}
     </Card>
   );

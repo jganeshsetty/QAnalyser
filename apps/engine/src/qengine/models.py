@@ -40,6 +40,15 @@ def validate_safe_column_name(value: str) -> str:
     return value
 
 
+def validate_raw_column_name(value: str) -> str:
+    """Validate a raw source header name for read-only Phase 2 rename/drop operations."""
+    if not isinstance(value, str) or not value or len(value) > 256:
+        raise ValueError("Invalid raw column name length")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise ValueError(f"Control characters forbidden in raw header: {value!r}")
+    return value
+
+
 def _validate_iso_datetime(value: str) -> str:
     if not isinstance(value, str) or not _ISO_DATETIME_RE.fullmatch(value):
         raise ValueError(f"Invalid ISO-8601 datetime string: {value!r}")
@@ -88,22 +97,45 @@ DisguisedNullToken = Literal[
     " ",
     "N/A",
     "n/a",
+    "N/a",
     "NA",
     "na",
+    "N.A.",
+    "n.a.",
     "NULL",
     "null",
     "Null",
     "None",
     "none",
+    "NONE",
     "NaN",
     "nan",
+    "NAN",
     "-",
     "--",
     "?",
     "unknown",
+    "Unknown",
     "UNKNOWN",
     "TBD",
+    "tbd",
     "nil",
+    "ERROR",
+    "error",
+    "Error",
+    "#N/A",
+    "#n/a",
+    "#VALUE!",
+    "#REF!",
+    "#DIV/0!",
+    "#NAME?",
+    "MISSING",
+    "missing",
+    "Missing",
+    "undefined",
+    "UNDEFINED",
+    "not available",
+    "NOT AVAILABLE",
 ]
 
 DISGUISED_NULL_TOKENS: tuple[DisguisedNullToken, ...] = (
@@ -111,22 +143,50 @@ DISGUISED_NULL_TOKENS: tuple[DisguisedNullToken, ...] = (
     " ",
     "N/A",
     "n/a",
+    "N/a",
     "NA",
     "na",
+    "N.A.",
+    "n.a.",
     "NULL",
     "null",
     "Null",
     "None",
     "none",
+    "NONE",
     "NaN",
     "nan",
+    "NAN",
     "-",
     "--",
     "?",
     "unknown",
+    "Unknown",
     "UNKNOWN",
     "TBD",
+    "tbd",
     "nil",
+    "ERROR",
+    "error",
+    "Error",
+    "#N/A",
+    "#n/a",
+    "#VALUE!",
+    "#REF!",
+    "#DIV/0!",
+    "#NAME?",
+    "MISSING",
+    "missing",
+    "Missing",
+    "undefined",
+    "UNDEFINED",
+    "not available",
+    "NOT AVAILABLE",
+)
+
+# Canonical lowercase lookup set for fast case-insensitive SQL detection & cleanup.
+LOWER_DISGUISED_NULL_TOKENS: tuple[str, ...] = tuple(
+    dict.fromkeys(t.lower() for t in DISGUISED_NULL_TOKENS if t not in ("", " "))
 )
 
 AllowedCastType = Literal[
@@ -144,9 +204,18 @@ AllowedDateFormat = Literal[
     "%d/%m/%Y",
     "%Y/%m/%d",
     "%d-%m-%Y",
+    "%m-%d-%Y",
+    "%Y.%m.%d",
+    "%d.%m.%Y",
+    "%m/%d/%y",
+    "%d/%m/%y",
+    "%d-%b-%Y",
+    "%b %d, %Y",
     "%Y-%m-%d %H:%M:%S",
     "%Y-%m-%dT%H:%M:%S",
     "%Y-%m-%dT%H:%M:%SZ",
+    "%d/%m/%Y %H:%M:%S",
+    "%m/%d/%Y %H:%M:%S",
 ]
 
 PiiMaskStrategy = Literal[
@@ -154,6 +223,23 @@ PiiMaskStrategy = Literal[
     "redact_static",
     "mask_partial",
     "nullify",
+]
+
+DomainConstraint = Literal[
+    "non_negative",
+    "age_0_120",
+    "percent_0_100",
+    "not_future_date",
+]
+
+RuleCategory = Literal[
+    "structural",
+    "hygiene",
+    "schema",
+    "outliers",
+    "deduplication",
+    "privacy",
+    "ml_prep",
 ]
 
 RecipeSource = Literal[
@@ -166,12 +252,15 @@ RecipeSource = Literal[
 
 WHITELISTED_CLEANING_OPS: frozenset[str] = frozenset(
     {
+        "drop_empty_rows",
         "trim_whitespace",
         "normalize_disguised_nulls",
         "cast_type",
         "standardize_case",
+        "cluster_categories_key_collision",
         "normalize_date_format",
         "impute_missing",
+        "resolve_invalid_values",
         "clip_outliers_iqr",
         "filter_outlier_iqr",
         "drop_exact_duplicates",
@@ -179,6 +268,9 @@ WHITELISTED_CLEANING_OPS: frozenset[str] = frozenset(
         "mask_pii",
         "drop_column",
         "rename_column",
+        "scale_numeric",
+        "bin_numeric",
+        "encode_onehot",
     }
 )
 
@@ -203,6 +295,7 @@ FORBIDDEN_LLM_PAYLOAD_KEYS: frozenset[str] = frozenset(
 )
 
 SafeColumnName = Annotated[str, Field(min_length=1, max_length=128)]
+RawColumnName = Annotated[str, Field(min_length=1, max_length=256)]
 
 
 # ---------------------------------------------------------------------------
@@ -221,6 +314,19 @@ class PiiSignal(StrictCamelModel):
 class DisguisedNullCount(StrictCamelModel):
     token: DisguisedNullToken
     count: int = Field(ge=0)
+
+
+class HistogramBin(StrictCamelModel):
+    lower: float
+    upper: float
+    count: int = Field(ge=0)
+
+    @field_validator("lower", "upper")
+    @classmethod
+    def _ensure_finite_edge(cls, v: float) -> float:
+        if isinstance(v, bool) or not math.isfinite(float(v)):
+            raise ValueError("Histogram bin edge must be finite")
+        return float(v)
 
 
 class NumericStats(StrictCamelModel):
@@ -262,6 +368,12 @@ class ColumnProfile(StrictCamelModel):
     min_length: int | None = Field(default=None, ge=0)
     max_length: int | None = Field(default=None, ge=0)
     numeric_stats: NumericStats | None = None
+    histogram_bins: list[HistogramBin] = Field(default_factory=list, max_length=10)
+    domain_invalid_count: int = Field(default=0, ge=0)
+    clusterable_variant_count: int = Field(default=0, ge=0)
+    dominant_value_share: float | None = Field(default=None, ge=0.0, le=1.0)
+    is_key_candidate: bool = False
+    is_empty_or_junk: bool = False
     pii_signals: list[PiiSignal] = Field(max_length=7)
     risk_level: Literal["low", "medium", "high", "critical"]
     risk_reasons: list[str] = Field(max_length=6)
@@ -306,6 +418,7 @@ class DatasetFingerprint(StrictCamelModel):
     unified_column_count: int = Field(ge=0)
     total_files: int = Field(gt=0)
     total_bytes: int = Field(ge=0)
+    empty_row_count: int = Field(default=0, ge=0)
     exact_duplicate_row_count: int = Field(ge=0)
     exact_duplicate_rate: float = Field(ge=0.0, le=1.0)
     quality_score_before: float = Field(ge=0.0, le=100.0)
@@ -324,7 +437,7 @@ class DatasetFingerprint(StrictCamelModel):
 
 
 # ---------------------------------------------------------------------------
-# Pass 2 / Pass 3: CleaningRecipe & EXACT 13 Whitelisted Rules
+# Pass 2 / Pass 3: CleaningRecipe & Whitelisted Rules
 # ---------------------------------------------------------------------------
 
 
@@ -334,7 +447,7 @@ class _RuleMeta(StrictCamelModel):
     rationale: str = Field(min_length=4, max_length=320)
     severity: Literal["low", "medium", "high", "critical"] = "medium"
     estimated_rows_affected: int | None = Field(default=None, ge=0)
-    category: Literal["hygiene", "schema", "outliers", "deduplication", "privacy"]
+    category: RuleCategory
 
     @field_validator("id")
     @classmethod
@@ -342,6 +455,10 @@ class _RuleMeta(StrictCamelModel):
         if not _RULE_ID_RE.fullmatch(v):
             raise ValueError(f"Invalid rule id: {v!r}")
         return v
+
+
+class DropEmptyRowsRule(_RuleMeta):
+    op: Literal["drop_empty_rows"] = "drop_empty_rows"
 
 
 class TrimWhitespaceRule(_RuleMeta):
@@ -357,7 +474,7 @@ class TrimWhitespaceRule(_RuleMeta):
 class NormalizeDisguisedNullsRule(_RuleMeta):
     op: Literal["normalize_disguised_nulls"] = "normalize_disguised_nulls"
     column: SafeColumnName
-    tokens: list[DisguisedNullToken] = Field(min_length=1, max_length=20)
+    tokens: list[DisguisedNullToken] = Field(min_length=1, max_length=48)
 
     @field_validator("column")
     @classmethod
@@ -387,10 +504,20 @@ class StandardizeCaseRule(_RuleMeta):
         return validate_safe_column_name(v)
 
 
+class ClusterCategoriesKeyCollisionRule(_RuleMeta):
+    op: Literal["cluster_categories_key_collision"] = "cluster_categories_key_collision"
+    column: SafeColumnName
+
+    @field_validator("column")
+    @classmethod
+    def _safe_col(cls, v: str) -> str:
+        return validate_safe_column_name(v)
+
+
 class NormalizeDateFormatRule(_RuleMeta):
     op: Literal["normalize_date_format"] = "normalize_date_format"
     column: SafeColumnName
-    input_formats: list[AllowedDateFormat] = Field(min_length=1, max_length=6)
+    input_formats: list[AllowedDateFormat] = Field(min_length=1, max_length=16)
 
     @field_validator("column")
     @classmethod
@@ -401,13 +528,27 @@ class NormalizeDateFormatRule(_RuleMeta):
 class ImputeMissingRule(_RuleMeta):
     op: Literal["impute_missing"] = "impute_missing"
     column: SafeColumnName
-    strategy: Literal["median", "mean", "constant", "drop_row"]
+    strategy: Literal[
+        "median",
+        "mean",
+        "mode",
+        "group_median",
+        "group_mean",
+        "constant",
+        "drop_row",
+    ]
     constant_value: str | float | int | bool | None = None
+    group_by: SafeColumnName | None = None
 
     @field_validator("column")
     @classmethod
     def _safe_col(cls, v: str) -> str:
         return validate_safe_column_name(v)
+
+    @field_validator("group_by")
+    @classmethod
+    def _safe_group_by(cls, v: str | None) -> str | None:
+        return None if v is None else validate_safe_column_name(v)
 
     @field_validator("constant_value")
     @classmethod
@@ -421,10 +562,24 @@ class ImputeMissingRule(_RuleMeta):
         return v
 
     @model_validator(mode="after")
-    def _require_constant_when_strategy_constant(self) -> ImputeMissingRule:
+    def _check_strategy_requirements(self) -> ImputeMissingRule:
         if self.strategy == "constant" and self.constant_value is None:
             raise ValueError("constantValue is required when strategy='constant'")
+        if self.strategy in ("group_median", "group_mean") and not self.group_by:
+            raise ValueError("groupBy is required for group_median/group_mean")
         return self
+
+
+class ResolveInvalidValuesRule(_RuleMeta):
+    op: Literal["resolve_invalid_values"] = "resolve_invalid_values"
+    column: SafeColumnName
+    constraint: DomainConstraint
+    action: Literal["nullify", "drop_row"] = "nullify"
+
+    @field_validator("column")
+    @classmethod
+    def _safe_col(cls, v: str) -> str:
+        return validate_safe_column_name(v)
 
 
 class ClipOutliersIqrRule(_RuleMeta):
@@ -504,7 +659,34 @@ class MaskPiiRule(_RuleMeta):
 
 class DropColumnRule(_RuleMeta):
     op: Literal["drop_column"] = "drop_column"
+    column: RawColumnName
+
+    @field_validator("column")
+    @classmethod
+    def _safe_col(cls, v: str) -> str:
+        return validate_raw_column_name(v)
+
+
+class RenameColumnRule(_RuleMeta):
+    op: Literal["rename_column"] = "rename_column"
+    column: RawColumnName
+    new_name: SafeColumnName
+
+    @field_validator("column")
+    @classmethod
+    def _safe_raw_col(cls, v: str) -> str:
+        return validate_raw_column_name(v)
+
+    @field_validator("new_name")
+    @classmethod
+    def _safe_new_col(cls, v: str) -> str:
+        return validate_safe_column_name(v)
+
+
+class ScaleNumericRule(_RuleMeta):
+    op: Literal["scale_numeric"] = "scale_numeric"
     column: SafeColumnName
+    method: Literal["minmax", "zscore"] = "minmax"
 
     @field_validator("column")
     @classmethod
@@ -512,12 +694,24 @@ class DropColumnRule(_RuleMeta):
         return validate_safe_column_name(v)
 
 
-class RenameColumnRule(_RuleMeta):
-    op: Literal["rename_column"] = "rename_column"
+class BinNumericRule(_RuleMeta):
+    op: Literal["bin_numeric"] = "bin_numeric"
     column: SafeColumnName
-    new_name: SafeColumnName
+    bins: int = Field(default=3, ge=3, le=5)
+    strategy: Literal["quantile", "equal_width"] = "quantile"
 
-    @field_validator("column", "new_name")
+    @field_validator("column")
+    @classmethod
+    def _safe_col(cls, v: str) -> str:
+        return validate_safe_column_name(v)
+
+
+class EncodeOneHotRule(_RuleMeta):
+    op: Literal["encode_onehot"] = "encode_onehot"
+    column: SafeColumnName
+    max_categories: int = Field(default=8, ge=2, le=12)
+
+    @field_validator("column")
     @classmethod
     def _safe_col(cls, v: str) -> str:
         return validate_safe_column_name(v)
@@ -525,12 +719,15 @@ class RenameColumnRule(_RuleMeta):
 
 CleaningRule = Annotated[
     Union[
+        DropEmptyRowsRule,
         TrimWhitespaceRule,
         NormalizeDisguisedNullsRule,
         CastTypeRule,
         StandardizeCaseRule,
+        ClusterCategoriesKeyCollisionRule,
         NormalizeDateFormatRule,
         ImputeMissingRule,
+        ResolveInvalidValuesRule,
         ClipOutliersIqrRule,
         FilterOutlierIqrRule,
         DropExactDuplicatesRule,
@@ -538,6 +735,9 @@ CleaningRule = Annotated[
         MaskPiiRule,
         DropColumnRule,
         RenameColumnRule,
+        ScaleNumericRule,
+        BinNumericRule,
+        EncodeOneHotRule,
     ],
     Field(discriminator="op"),
 ]
@@ -552,7 +752,7 @@ class CleaningRecipe(StrictCamelModel):
     schema_version: Literal["1.0"] = "1.0"
     job_id: str = Field(min_length=1)
     summary: str = Field(min_length=4, max_length=600)
-    rules: list[CleaningRule] = Field(max_length=120)
+    rules: list[CleaningRule] = Field(max_length=200)
     output_compression: Literal["zstd"] = "zstd"
     output_format: Literal["parquet"] = "parquet"
     safety_guarantee: SafetyGuarantee = Field(default_factory=SafetyGuarantee)
@@ -581,10 +781,54 @@ class OutputArtifactFile(StrictCamelModel):
 
     @field_validator("sha256")
     @classmethod
-    def _valid_hex(cls, v: str) -> str:
+    def _valid_sha(cls, v: str) -> str:
         if not _HEX64_RE.fullmatch(v):
-            raise ValueError("sha256 must be 64 lowercase hex characters")
+            raise ValueError("Invalid SHA-256 hex digest")
         return v
+
+
+class CsvArtifactFile(StrictCamelModel):
+    object_key: str = Field(min_length=1)
+    file_name: str = Field(min_length=1)
+    size_bytes: int = Field(ge=0)
+    row_count: int = Field(ge=0)
+    sha256: str
+
+    @field_validator("sha256")
+    @classmethod
+    def _valid_sha(cls, v: str) -> str:
+        if not _HEX64_RE.fullmatch(v):
+            raise ValueError("Invalid SHA-256 hex digest")
+        return v
+
+
+class BundleArtifactFile(StrictCamelModel):
+    object_key: str = Field(min_length=1)
+    file_name: str = Field(min_length=1)
+    size_bytes: int = Field(ge=0)
+    sha256: str
+    contains_csv: bool
+    included_files: list[str] = Field(max_length=250)
+
+    @field_validator("sha256")
+    @classmethod
+    def _valid_sha(cls, v: str) -> str:
+        if not _HEX64_RE.fullmatch(v):
+            raise ValueError("Invalid SHA-256 hex digest")
+        return v
+
+
+class ColumnDiffSummary(StrictCamelModel):
+    column: str = Field(min_length=1, max_length=128)
+    type_before: str = Field(min_length=1, max_length=64)
+    type_after: str = Field(min_length=1, max_length=64)
+    nulls_before: int = Field(ge=0)
+    nulls_after: int = Field(ge=0)
+    disguised_nulls_before: int = Field(ge=0)
+    disguised_nulls_after: int = Field(ge=0)
+    outliers_before: int = Field(ge=0)
+    outliers_after: int = Field(ge=0)
+    operations: list[str] = Field(max_length=20)
 
 
 class AppliedRuleAudit(StrictCamelModel):
@@ -612,9 +856,9 @@ class LineageMetadata(StrictCamelModel):
         "lineage_chain_sha256",
     )
     @classmethod
-    def _valid_hex(cls, v: str) -> str:
+    def _valid_sha(cls, v: str) -> str:
         if not _HEX64_RE.fullmatch(v):
-            raise ValueError("Lineage digest must be 64 lowercase hex characters")
+            raise ValueError("Invalid SHA-256 hex digest")
         return v
 
 
@@ -666,6 +910,9 @@ class ComplianceAuditReport(StrictCamelModel):
     applied_rules: list[AppliedRuleAudit]
     approved_rules: list[CleaningRule]
     output_files: list[OutputArtifactFile]
+    csv_file: CsvArtifactFile | None = None
+    bundle_file: BundleArtifactFile | None = None
+    column_diffs: list[ColumnDiffSummary] = Field(default_factory=list, max_length=256)
     compliance_summary: str = Field(min_length=4, max_length=1200)
     storage_policy: StoragePolicy = Field(default_factory=StoragePolicy)
 
@@ -675,26 +922,21 @@ class ComplianceAuditReport(StrictCamelModel):
         return _validate_iso_datetime(v)
 
 
-# ---------------------------------------------------------------------------
-# Worker Request & Callback Payloads (Edge <-> Engine)
-# ---------------------------------------------------------------------------
-
-
 class InputManifestFile(StrictCamelModel):
     file_id: str = Field(min_length=1)
     relative_path: str = Field(min_length=1, max_length=512)
-    file_name: str | None = Field(default=None, max_length=255)
+    file_name: str | None = None
     file_format: SupportedFileFormat
     size_bytes: int = Field(ge=0)
     object_key: str = Field(min_length=1)
-    etag: str | None = Field(default=None, max_length=256)
+    etag: str | None = None
     client_sha256: str | None = None
 
     @field_validator("client_sha256")
     @classmethod
-    def _valid_sha(cls, v: str | None) -> str | None:
+    def _valid_opt_sha(cls, v: str | None) -> str | None:
         if v is None:
             return None
         if not _HEX64_RE.fullmatch(v):
-            raise ValueError("clientSha256 must be 64 lowercase hex characters")
+            raise ValueError("Invalid clientSha256 digest")
         return v

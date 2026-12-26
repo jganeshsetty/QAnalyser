@@ -24,6 +24,45 @@ export const OutputArtifactFileSchema = z
   .strict();
 export type OutputArtifactFile = z.infer<typeof OutputArtifactFileSchema>;
 
+export const CsvArtifactFileSchema = z
+  .object({
+    objectKey: z.string().min(1),
+    fileName: z.string().min(1),
+    sizeBytes: z.number().int().nonnegative(),
+    rowCount: z.number().int().nonnegative(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+  })
+  .strict();
+export type CsvArtifactFile = z.infer<typeof CsvArtifactFileSchema>;
+
+export const BundleArtifactFileSchema = z
+  .object({
+    objectKey: z.string().min(1),
+    fileName: z.string().min(1),
+    sizeBytes: z.number().int().nonnegative(),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    containsCsv: z.boolean(),
+    includedFiles: z.array(z.string().min(1)).max(250),
+  })
+  .strict();
+export type BundleArtifactFile = z.infer<typeof BundleArtifactFileSchema>;
+
+export const ColumnDiffSummarySchema = z
+  .object({
+    column: z.string().min(1).max(128),
+    typeBefore: z.string().min(1).max(64),
+    typeAfter: z.string().min(1).max(64),
+    nullsBefore: z.number().int().nonnegative(),
+    nullsAfter: z.number().int().nonnegative(),
+    disguisedNullsBefore: z.number().int().nonnegative(),
+    disguisedNullsAfter: z.number().int().nonnegative(),
+    outliersBefore: z.number().int().nonnegative(),
+    outliersAfter: z.number().int().nonnegative(),
+    operations: z.array(z.string().min(1)).max(20),
+  })
+  .strict();
+export type ColumnDiffSummary = z.infer<typeof ColumnDiffSummarySchema>;
+
 export const AppliedRuleAuditSchema = z
   .object({
     ruleId: z.string().min(1),
@@ -89,6 +128,9 @@ export const ComplianceAuditReportSchema = z
     appliedRules: z.array(AppliedRuleAuditSchema),
     approvedRules: z.array(CleaningRuleSchema),
     outputFiles: z.array(OutputArtifactFileSchema),
+    csvFile: CsvArtifactFileSchema.nullable().optional(),
+    bundleFile: BundleArtifactFileSchema.nullable().optional(),
+    columnDiffs: z.array(ColumnDiffSummarySchema).max(256).default([]),
     complianceSummary: z.string().min(4).max(1200),
     storagePolicy: z
       .object({

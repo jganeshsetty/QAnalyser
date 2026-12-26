@@ -203,3 +203,87 @@ def test_storage_path_traversal_guard() -> None:
     for bad_key in ("../secret", "a/../../b", "/etc/passwd", "C:/Windows/win.ini", "a\x00b"):
         with pytest.raises(StorageSecurityError):
             sanitize_object_key(bad_key)
+
+
+@pytest.mark.parametrize(
+    "bad_rule",
+    [
+        {
+            "id": "r_empty_extra",
+            "op": "drop_empty_rows",
+            "sql": "DELETE FROM t",
+            "rationale": "Inject extra SQL field on drop_empty_rows",
+            "category": "structural",
+        },
+        {
+            "id": "r_cluster_bad_col",
+            "op": "cluster_categories_key_collision",
+            "column": 'city"; DROP TABLE x;--',
+            "rationale": "Unsafe column on cluster op",
+            "category": "hygiene",
+        },
+        {
+            "id": "r_invalid_bad_constraint",
+            "op": "resolve_invalid_values",
+            "column": "price",
+            "constraint": "value > 0 OR 1=1",
+            "action": "nullify",
+            "rationale": "SQL injection in domain constraint",
+            "category": "outliers",
+        },
+        {
+            "id": "r_invalid_bad_action",
+            "op": "resolve_invalid_values",
+            "column": "price",
+            "constraint": "non_negative",
+            "action": "truncate_table",
+            "rationale": "Disallowed action on resolve_invalid_values",
+            "category": "outliers",
+        },
+        {
+            "id": "r_scale_bad_method",
+            "op": "scale_numeric",
+            "column": "price",
+            "method": "exec_custom",
+            "rationale": "Disallowed scaling method",
+            "category": "ml_prep",
+        },
+        {
+            "id": "r_bin_bad_count",
+            "op": "bin_numeric",
+            "column": "price",
+            "bins": 50,
+            "strategy": "quantile",
+            "rationale": "Bin count exceeds max 5",
+            "category": "ml_prep",
+        },
+        {
+            "id": "r_onehot_bad_max",
+            "op": "encode_onehot",
+            "column": "city",
+            "maxCategories": 999,
+            "rationale": "One-hot maxCategories exceeds 12",
+            "category": "ml_prep",
+        },
+        {
+            "id": "r_impute_bad_group",
+            "op": "impute_missing",
+            "column": "price",
+            "strategy": "group_median",
+            "groupBy": "missing_col",
+            "rationale": "Unknown groupBy column",
+            "category": "hygiene",
+        },
+        {
+            "id": "r_impute_bad_strategy",
+            "op": "impute_missing",
+            "column": "price",
+            "strategy": "select_subquery",
+            "rationale": "Invalid imputation strategy",
+            "category": "hygiene",
+        },
+    ],
+)
+def test_new_phase_ops_reject_injection_and_invalid_params(bad_rule: dict) -> None:
+    with pytest.raises(UnsafeRecipeError):
+        compile_recipe(_base_recipe([bad_rule]), ["price", "city"], pii_salt="salt")
