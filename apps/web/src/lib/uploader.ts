@@ -869,7 +869,9 @@ export class MultipartUploadManager {
             );
             if (existing.uploadId === init.uploadId && existing.partSizeBytes === init.partSizeBytes) {
               for (const p of existing.parts) {
-                state.completedEtags.set(p.partNumber, normalizeEtag(p.etag));
+                const etag = normalizeEtag(p.etag);
+                if (!etag) continue;
+                state.completedEtags.set(p.partNumber, etag);
                 state.partProgress.set(p.partNumber, p.sizeBytes);
               }
               this.recomputeFileProgress(state);
