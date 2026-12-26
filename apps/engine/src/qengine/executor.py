@@ -928,14 +928,28 @@ def _step_is_fusible(step: CompiledStep) -> bool:
     return True
 
 
+def _drop_temp_relation(conn: duckdb.DuckDBPyConnection, name: str) -> None:
+    """Safely drop a temp view or temp table created by an earlier pipeline step."""
+    try:
+        conn.execute(f"DROP VIEW IF EXISTS {name}")
+    except duckdb.Error:
+        pass
+    try:
+        conn.execute(f"DROP TABLE IF EXISTS {name}")
+    except duckdb.Error:
+        pass
+
+
 def _fuse_nonblocking_block(
     conn: duckdb.DuckDBPyConnection,
     block: list[CompiledStep],
     prev_table: str,
     next_table: str,
     prev_rows: int,
-) -> tuple[int, list[tuple[CompiledStep, bool, str | None, int, int]]]:
-    """Fuse consecutive non-blocking transforms into ONE DuckDB CTE projection (1 disk write, 0 copies)."""
+    *,
+    spill_dir: Path | None = None,
+) -> tuple[int, list[tuple[CompiledStep, bool, str | None, int, int]], Path | None]:
+    """Fuse consecutive non-blocking transforms into ONE streaming DuckDB CTE -> Zstd Parquet spill."""
     cols = _table_columns(conn, prev_table)
     live_types: dict[str, str] = {
         str(r[0]): str(r[1]).upper()
@@ -1023,11 +1037,25 @@ def _fuse_nonblocking_block(
             ctes.append(f"{cte_name} AS (SELECT {', '.join(select_list)} FROM {src})")
         src = cte_name
 
-    # Single vectorized streaming write into next_table (zero intermediate temp tables).
-    conn.execute(
-        f"CREATE OR REPLACE TEMP TABLE {next_table} AS WITH {', '.join(ctes)} SELECT * FROM {src}",
-        params,
-    )
+    # Stream fused CTE directly to compressed Zstd Parquet on disk (O(1) RAM vs in-memory TEMP TABLE).
+    spill_pq: Path | None = None
+    if spill_dir is not None:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        spill_pq = spill_dir / f"{next_table}.parquet"
+        conn.execute(
+            f"COPY (WITH {', '.join(ctes)} SELECT * FROM {src}) "
+            f"TO {quote_sql_literal(spill_pq.as_posix())} "
+            "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)",
+            params,
+        )
+        conn.execute(
+            f"CREATE OR REPLACE TEMP VIEW {next_table} AS SELECT * FROM read_parquet({quote_sql_literal(spill_pq.as_posix())})"
+        )
+    else:
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS WITH {', '.join(ctes)} SELECT * FROM {src}",
+            params,
+        )
     curr_rows = _table_count(conn, next_table)
 
     # Count PII masked rows accurately when PII masking rules are part of the fused block.
@@ -1067,7 +1095,7 @@ def _fuse_nonblocking_block(
             p_delta = 0
         step_meta.append((step, True, None, aff, p_delta))
 
-    return curr_rows, step_meta
+    return curr_rows, step_meta, spill_pq
 
 
 def _verify_quality_gates(
@@ -1453,6 +1481,7 @@ def run_execute_job(
                 )
 
             current_table = "unified_raw"
+            prev_spill_pq: Path | None = None
             curr_rows = rows_input
             rows_deduplicated = 0
             pii_values_masked = 0
@@ -1489,7 +1518,10 @@ def run_execute_job(
                             elif not block_applied[bstep.rule.id]:
                                 block_reason[bstep.rule.id] = sk_r
                             if current_table.startswith("_qstep_"):
-                                conn.execute(f"DROP TABLE IF EXISTS {current_table}")
+                                _drop_temp_relation(conn, current_table)
+                                if prev_spill_pq is not None:
+                                    prev_spill_pq.unlink(missing_ok=True)
+                                    prev_spill_pq = None
                             current_table = next_table
                             curr_rows = next_rows
                         if pass_delta == 0:
@@ -1517,12 +1549,13 @@ def run_execute_job(
                     continue
 
                 if _step_is_fusible(step):
-                    # Fuse consecutive non-blocking rules into ONE vectorized SQL CTE projection (no intermediate copies).
+                    # Fuse up to 16 consecutive non-blocking rules into ONE streaming CTE -> Zstd Parquet spill.
                     fuse_start = idx
-                    while idx < total_steps and _step_is_fusible(plan.steps[idx]):
+                    while idx < total_steps and _step_is_fusible(plan.steps[idx]) and (idx - fuse_start) < 16:
                         idx += 1
                     block = plan.steps[fuse_start:idx]
                     next_table = f"_qstep_{fuse_start}"
+                    new_spill_pq: Path | None = None
                     if len(block) == 1:
                         only = block[0]
                         applied, skipped_reason, affected, next_rows, pii_delta, is_dedup = _execute_step(
@@ -1531,8 +1564,8 @@ def run_execute_job(
                         block_results = [(only, applied, skipped_reason, affected, pii_delta)]
                         del is_dedup
                     else:
-                        next_rows, block_results = _fuse_nonblocking_block(
-                            conn, block, current_table, next_table, curr_rows
+                        next_rows, block_results, new_spill_pq = _fuse_nonblocking_block(
+                            conn, block, current_table, next_table, curr_rows, spill_dir=session.temp_dir
                         )
 
                     for bstep, applied, skipped_reason, affected, pii_delta in block_results:
@@ -1556,8 +1589,11 @@ def run_execute_job(
                             )
                         )
                     if current_table.startswith("_qstep_"):
-                        conn.execute(f"DROP TABLE IF EXISTS {current_table}")
+                        _drop_temp_relation(conn, current_table)
+                        if prev_spill_pq is not None:
+                            prev_spill_pq.unlink(missing_ok=True)
                     current_table = next_table
+                    prev_spill_pq = new_spill_pq
                     curr_rows = next_rows
                     if progress_cb and total_steps > 0:
                         pct = 15 + int((idx / total_steps) * 50)
@@ -1593,7 +1629,10 @@ def run_execute_job(
                 )
 
                 if current_table.startswith("_qstep_"):
-                    conn.execute(f"DROP TABLE IF EXISTS {current_table}")
+                    _drop_temp_relation(conn, current_table)
+                    if prev_spill_pq is not None:
+                        prev_spill_pq.unlink(missing_ok=True)
+                        prev_spill_pq = None
                 current_table = next_table
                 curr_rows = next_rows
                 idx += 1
