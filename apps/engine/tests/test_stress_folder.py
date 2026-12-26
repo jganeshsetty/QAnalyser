@@ -237,11 +237,12 @@ def test_full_dirty_multifile_stress_pipeline(tmp_path: Path) -> None:
         ).fetchone()
         assert bad_status == (0,)
 
-        # Extreme outlier 999999.00 was clipped below 1000.
+        # Extreme statistical outlier 999999.00 is preserved (never silently clipped) and flagged.
         max_amt = verify_conn.execute(
             f"SELECT MAX(CAST(amount AS DOUBLE)) FROM read_parquet('{pq_sql}')"
         ).fetchone()
-        assert max_amt is not None and max_amt[0] is not None and float(max_amt[0]) < 1000.0
+        assert max_amt is not None and max_amt[0] is not None and float(max_amt[0]) == 999999.0
+        assert any(r.op == "flag_outliers_iqr" and r.applied for r in audit.applied_rules)
     finally:
         verify_conn.close()
 

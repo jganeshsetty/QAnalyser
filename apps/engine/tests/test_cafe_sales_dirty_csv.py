@@ -189,11 +189,16 @@ def test_cafe_sales_5_phase_pipeline_and_zip_bundle(tmp_path: Path) -> None:
         ).fetchone()
         assert txn_1012_price is not None and abs(float(txn_1012_price[0]) - 18.50) < 0.01
 
-        # Zero negative prices, zero age > 120, zero outlier 99999, zero null price/age/category
-        bad_prices = con.execute(
-            f"SELECT COUNT(*) FROM read_parquet('{pq_sql}') WHERE \"{price_col}\" IS NULL OR \"{price_col}\" < 0 OR \"{price_col}\" > 500"
+        # Zero negative prices, valid extreme 99999 preserved & outlier-flagged, >15%-missing prices kept NULL (not fabricated)
+        neg_prices = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{pq_sql}') WHERE \"{price_col}\" < 0"
         ).fetchone()[0]
-        assert bad_prices == 0
+        assert neg_prices == 0
+        extreme_kept = con.execute(
+            f"SELECT COUNT(*) FROM read_parquet('{pq_sql}') WHERE \"{price_col}\" = 99999.0"
+        ).fetchone()[0]
+        assert extreme_kept == 1
+        assert any(r.op == "flag_outliers_iqr" and r.applied for r in audit.applied_rules)
 
         bad_ages = con.execute(
             f"SELECT COUNT(*) FROM read_parquet('{pq_sql}') WHERE age IS NULL OR age < 0 OR age > 120"

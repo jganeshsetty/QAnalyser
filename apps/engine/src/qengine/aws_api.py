@@ -83,6 +83,8 @@ def _detect_format(file_name: str) -> SupportedFileFormat | None:
         return "csv"
     if lower.endswith(".tsv"):
         return "tsv"
+    if lower.endswith(".xlsx"):
+        return "xlsx"
     if lower.endswith(".parquet"):
         return "parquet"
     if lower.endswith(".jsonl") or lower.endswith(".ndjson"):
@@ -266,6 +268,10 @@ def _validate_recipe_columns(recipe: CleaningRecipe, fp: DatasetFingerprint) -> 
         order_by = getattr(rule, "order_by", None)
         if order_by and order_by not in live_cols:
             errs.append(f"Rule '{rule.id}' references unknown orderBy column '{order_by}'")
+        for attr in ("col_a", "col_b", "col_c", "determinant", "dependent"):
+            val = getattr(rule, attr, None)
+            if val and val not in live_cols:
+                errs.append(f"Rule '{rule.id}' references unknown column '{val}'")
         if rule.enabled and rule.op == "scale_numeric":
             live_cols.add(f"{rule.column}_scaled")
         elif rule.enabled and rule.op == "bin_numeric":
@@ -496,6 +502,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                     job_id=job_id,
                     files=manifest_files,
                     max_fingerprint_bytes=cfg.fingerprint_max_bytes,
+                    temp_dir=session.temp_dir,
                     progress_cb=on_progress,
                 )
             fp_json = json.dumps(fp.model_dump(by_alias=True, mode="json"), separators=(",", ":"))

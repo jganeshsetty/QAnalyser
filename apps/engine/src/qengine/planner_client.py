@@ -23,11 +23,14 @@ from qengine.models import (
     DropEmptyRowsRule,
     DropExactDuplicatesRule,
     EncodeOneHotRule,
+    FlagOutliersIqrRule,
     ImputeMissingRule,
     MaskPiiRule,
     NormalizeDateFormatRule,
     NormalizeDisguisedNullsRule,
     PiiMaskStrategy,
+    RecoverAlgebraicRule,
+    RecoverFunctionalDepRule,
     RenameColumnRule,
     ResolveInvalidValuesRule,
     SafetyGuarantee,
@@ -128,6 +131,19 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             used_names.add(col.name)
             live_name_map[col.name] = col.name
 
+    # Collect invariant participant columns BEFORE emitting blind statistical imputation.
+    fd_cols: set[str] = set()
+    alg_cols: set[str] = set()
+    for fd in fingerprint.functional_dependencies:
+        if fd.determinant in live_name_map and fd.dependent in live_name_map:
+            fd_cols.add(live_name_map[fd.determinant])
+            fd_cols.add(live_name_map[fd.dependent])
+    for inv in fingerprint.algebraic_invariants:
+        if inv.col_a in live_name_map and inv.col_b in live_name_map and inv.col_c in live_name_map:
+            alg_cols.add(live_name_map[inv.col_a])
+            alg_cols.add(live_name_map[inv.col_b])
+            alg_cols.add(live_name_map[inv.col_c])
+
     # Track detected date/timestamp column for key-based deduplication ordering.
     # Prefer updated/modified timestamps over plain transaction/event dates.
     date_order_col: str | None = None
@@ -135,8 +151,10 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
     key_candidates: list[str] = []
 
     # ------------------------------------------------------------------
-    # PHASE 3: Core Cleaning (The 7 Fixes + PII Privacy Masking)
+    # PHASE 3: Core Cleaning (Pre-Recovery Hygiene -> Types/Dates -> Case/Cluster ->
+    #          Hard Domain Invalids -> Deterministic Recovery -> Safe Imputation -> PII -> Dedup)
     # ------------------------------------------------------------------
+    deferred_post_recovery: list[CleaningRule] = []
     for col in surviving_cols:
         name = live_name_map[col.name]
         has_regex_pii = any(s.match_count > 0 for s in col.pii_signals)
@@ -158,18 +176,17 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             key_candidates.append(name)
 
         # 3a. Deep whitespace, NBSP, BOM, control-char & multi-space hygiene.
-        if col.whitespace_issue_count > 0 or (col.inferred_type == "VARCHAR" and not has_regex_pii):
-            if col.whitespace_issue_count > 0:
-                rules.append(
-                    TrimWhitespaceRule(
-                        id=next_id("trim"),
-                        category="hygiene",
-                        severity="low",
-                        estimated_rows_affected=col.whitespace_issue_count,
-                        rationale=f"Trim edges, strip NBSP/BOM, and collapse repeated spaces in '{name}'.",
-                        column=name,
-                    )
+        if col.whitespace_issue_count > 0:
+            rules.append(
+                TrimWhitespaceRule(
+                    id=next_id("trim"),
+                    category="hygiene",
+                    severity="low",
+                    estimated_rows_affected=col.whitespace_issue_count,
+                    rationale=f"Trim edges, strip NBSP/BOM, and collapse repeated spaces in '{name}'.",
+                    column=name,
                 )
+            )
 
         # 3b. Case-insensitive disguised null normalization (catches ERROR, #N/A, UNKNOWN, etc.).
         if col.disguised_null_count > 0 and col.disguised_null_tokens:
@@ -242,7 +259,7 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
                 )
             )
 
-        # 3e. Domain-invalid errors first, then valid extreme IQR winsorization (skip IDs/years/ratings).
+        # 3e. Hard domain-invalid errors ONLY (nullify). Statistical extremes are FLAGGED, NEVER silently capped.
         domain_constraint = detect_domain_constraint(name, effective_type)
         if domain_constraint is not None and col.domain_invalid_count > 0 and not has_regex_pii:
             rules.append(
@@ -265,20 +282,33 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             and col.numeric_stats.iqr_outlier_count > 0
             and effective_type in ("DOUBLE", "BIGINT")
         ):
-            rules.append(
+            deferred_post_recovery.append(
+                FlagOutliersIqrRule(
+                    id=next_id("flag_iqr"),
+                    category="outliers",
+                    severity="low",
+                    estimated_rows_affected=col.numeric_stats.iqr_outlier_count,
+                    rationale=f"Flag {col.numeric_stats.iqr_outlier_count} statistical IQR extreme(s) in '{name}' without mutating valid values.",
+                    column=name,
+                    multiplier=1.5,
+                )
+            )
+            deferred_post_recovery.append(
                 ClipOutliersIqrRule(
                     id=next_id("iqr"),
                     category="outliers",
                     severity="medium",
+                    enabled=False,
                     estimated_rows_affected=col.numeric_stats.iqr_outlier_count,
-                    rationale=f"Winsorize {col.numeric_stats.iqr_outlier_count} extreme IQR outlier(s) in '{name}' to 1.5x IQR bounds.",
+                    rationale=f"Optional (OFF by default): winsorize {col.numeric_stats.iqr_outlier_count} extreme IQR value(s) in '{name}' to 1.5x IQR bounds.",
                     column=name,
                     multiplier=1.5,
                 )
             )
 
-        # 3f. Missing value imputation (skip IDs, keys, PII, dates).
+        # 3f. Missingness-aware safe imputation (deferred until AFTER deterministic FD/algebraic recovery).
         total_missing = col.null_count + col.disguised_null_count + col.domain_invalid_count
+        missing_rate = (total_missing / max(1, fingerprint.unified_row_count)) if fingerprint.unified_row_count > 0 else 0.0
         if (
             total_missing > 0
             and not has_regex_pii
@@ -286,39 +316,57 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             and not is_non_continuous_numeric_column(name)
             and effective_type in ("DOUBLE", "BIGINT", "VARCHAR")
         ):
-            if effective_type in ("DOUBLE", "BIGINT"):
-                skew = col.numeric_stats.skewness if col.numeric_stats else None
-                strategy = "median" if (skew is None or abs(skew) > 1.0) else "mean"
-                rules.append(
-                    ImputeMissingRule(
-                        id=next_id("impute"),
-                        category="hygiene",
-                        severity="medium",
-                        estimated_rows_affected=total_missing,
-                        rationale=f"Impute {total_missing} missing/invalid value(s) in '{name}' using column {strategy}.",
-                        column=name,
-                        strategy=strategy,  # type: ignore[arg-type]
+            if effective_type == "BIGINT" and not col.has_fractional_values:
+                # Preserve integer fidelity; skip blind fill on algebraic participants so math stays exact.
+                if name not in alg_cols and missing_rate <= 0.15:
+                    deferred_post_recovery.append(
+                        ImputeMissingRule(
+                            id=next_id("impute"),
+                            category="hygiene",
+                            severity="medium",
+                            estimated_rows_affected=total_missing,
+                            rationale=f"Impute remaining missing whole-number value(s) in '{name}' using integer-rounded median.",
+                            column=name,
+                            strategy="median",
+                        )
                     )
-                )
+            elif effective_type in ("DOUBLE", "BIGINT"):
+                if name not in alg_cols and name not in fd_cols and missing_rate <= 0.15:
+                    skew = col.numeric_stats.skewness if col.numeric_stats else None
+                    strategy = "median" if (skew is None or abs(skew) > 1.0) else "mean"
+                    deferred_post_recovery.append(
+                        ImputeMissingRule(
+                            id=next_id("impute"),
+                            category="hygiene",
+                            severity="medium",
+                            estimated_rows_affected=total_missing,
+                            rationale=f"Impute remaining missing value(s) in '{name}' using column {strategy}.",
+                            column=name,
+                            strategy=strategy,  # type: ignore[arg-type]
+                        )
+                    )
             elif col.approx_distinct <= 25 and col.cardinality_ratio <= 0.60:
-                rules.append(
-                    ImputeMissingRule(
-                        id=next_id("impute"),
-                        category="hygiene",
-                        severity="medium",
-                        estimated_rows_affected=total_missing,
-                        rationale=f"Impute {total_missing} missing value(s) in categorical '{name}' using the mode (most frequent category).",
-                        column=name,
-                        strategy="mode",
+                if missing_rate <= 0.04 and name not in fd_cols:
+                    deferred_post_recovery.append(
+                        ImputeMissingRule(
+                            id=next_id("impute"),
+                            category="hygiene",
+                            severity="medium",
+                            estimated_rows_affected=total_missing,
+                            rationale=f"Impute low-missingness ({missing_rate * 100:.1f}%) categorical '{name}' using the mode.",
+                            column=name,
+                            strategy="mode",
+                        )
                     )
-                )
+                # Above 4% missingness (or FD participant), preserve SQL NULL instead of inventing
+                # placeholder tokens or mode-skewing class shares; documented in Pass 5 audit report.
 
-        # 3g. Privacy: mask detected PII columns.
+        # 3g. Privacy: mask detected PII columns (deferred after recovery).
         if top_pii is not None and top_pii.match_count > 0:
             strategy: PiiMaskStrategy = _DEFAULT_MASK_BY_PII.get(
                 top_pii.pii_type, "redact_static"
             )  # type: ignore[assignment]
-            rules.append(
+            deferred_post_recovery.append(
                 MaskPiiRule(
                     id=next_id("pii"),
                     category="privacy",
@@ -332,6 +380,54 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
                     strategy=strategy,
                 )
             )
+
+    # 3e-bis. Deterministic recovery FIRST (fixed-point loop runs FD <-> Algebraic inside executor).
+    for fd in fingerprint.functional_dependencies:
+        det_name = live_name_map.get(fd.determinant)
+        dep_name = live_name_map.get(fd.dependent)
+        if det_name and dep_name and det_name != dep_name:
+            rules.append(
+                RecoverFunctionalDepRule(
+                    id=next_id("recfd"),
+                    category="schema",
+                    severity="high",
+                    estimated_rows_affected=fd.recoverable_dependent + fd.recoverable_determinant_unique,
+                    rationale=(
+                        f"Deterministically recover missing cells via 100%-pure lookup '{det_name} -> {dep_name}' "
+                        "(and unique reverse mappings) before statistical imputation."
+                    ),
+                    determinant=det_name,
+                    dependent=dep_name,
+                    bidirectional_unique=True,
+                    min_purity=1.0,
+                )
+            )
+    for inv in fingerprint.algebraic_invariants:
+        ca = live_name_map.get(inv.col_a)
+        cb = live_name_map.get(inv.col_b)
+        cc = live_name_map.get(inv.col_c)
+        if ca and cb and cc and len({ca, cb, cc}) == 3:
+            sym = "*" if inv.op == "multiply" else "+"
+            rules.append(
+                RecoverAlgebraicRule(
+                    id=next_id("recalg"),
+                    category="schema",
+                    severity="high",
+                    estimated_rows_affected=inv.recoverable_a + inv.recoverable_b + inv.recoverable_c,
+                    rationale=(
+                        f"Deterministically recover missing operands via '{ca} {sym} {cb} == {cc}' "
+                        f"({inv.match_rate * 100:.2f}% complete-row match) before statistical imputation."
+                    ),
+                    relation=inv.op,
+                    col_a=ca,
+                    col_b=cb,
+                    col_c=cc,
+                    min_match_rate=0.98,
+                )
+            )
+
+    # Append outlier flags, safe missingness-aware imputation, and PII masking after deterministic recovery.
+    rules.extend(deferred_post_recovery)
 
     # 3h. Deduplication LAST so trimmed/normalized/masked/imputed duplicates collapse cleanly.
     rules.append(

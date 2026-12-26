@@ -166,6 +166,8 @@ export function inferContentType(format: SupportedFileFormat): string {
       return "text/csv";
     case "tsv":
       return "text/tab-separated-values";
+    case "xlsx":
+      return "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
     case "parquet":
       return "application/vnd.apache.parquet";
     case "jsonl":

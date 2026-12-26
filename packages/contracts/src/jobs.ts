@@ -21,6 +21,7 @@ export type JobStatus = z.infer<typeof JobStatusSchema>;
 export const SupportedFileFormatSchema = z.enum([
   "csv",
   "tsv",
+  "xlsx",
   "parquet",
   "jsonl",
   "json",

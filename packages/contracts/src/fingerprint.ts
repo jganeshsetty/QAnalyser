@@ -133,6 +133,7 @@ export const ColumnProfileSchema = z
     dominantValueShare: z.number().min(0).max(1).nullable().default(null),
     isKeyCandidate: z.boolean().default(false),
     isEmptyOrJunk: z.boolean().default(false),
+    hasFractionalValues: z.boolean().default(false),
     piiSignals: z.array(PiiSignalSchema).max(7),
     riskLevel: z.enum(["low", "medium", "high", "critical"]),
     riskReasons: z.array(z.string().max(160)).max(6),
@@ -166,6 +167,35 @@ export const FileSummaryStatsSchema = z
   .strict();
 export type FileSummaryStats = z.infer<typeof FileSummaryStatsSchema>;
 
+export const AlgebraicInvariantSchema = z
+  .object({
+    op: z.enum(["multiply", "add"]),
+    colA: z.string().min(1).max(128),
+    colB: z.string().min(1).max(128),
+    colC: z.string().min(1).max(128),
+    completeRows: z.number().int().nonnegative(),
+    matchRate: z.number().min(0).max(1),
+    recoverableA: z.number().int().nonnegative().default(0),
+    recoverableB: z.number().int().nonnegative().default(0),
+    recoverableC: z.number().int().nonnegative().default(0),
+  })
+  .strict();
+export type AlgebraicInvariant = z.infer<typeof AlgebraicInvariantSchema>;
+
+export const FunctionalDependencySchema = z
+  .object({
+    determinant: z.string().min(1).max(128),
+    dependent: z.string().min(1).max(128),
+    completeRows: z.number().int().nonnegative(),
+    distinctDeterminants: z.number().int().nonnegative(),
+    purity: z.number().min(0).max(1),
+    reverseUniqueCount: z.number().int().nonnegative().default(0),
+    recoverableDependent: z.number().int().nonnegative().default(0),
+    recoverableDeterminantUnique: z.number().int().nonnegative().default(0),
+  })
+  .strict();
+export type FunctionalDependency = z.infer<typeof FunctionalDependencySchema>;
+
 export const DatasetFingerprintSchema = z
   .object({
     schemaVersion: z.literal("1.0"),
@@ -185,6 +215,8 @@ export const DatasetFingerprintSchema = z
     schemaDrift: z.array(SchemaDriftEventSchema).max(64),
     fileSummaries: z.array(FileSummaryStatsSchema).max(200),
     columns: z.array(ColumnProfileSchema).max(256),
+    algebraicInvariants: z.array(AlgebraicInvariantSchema).max(24).default([]),
+    functionalDependencies: z.array(FunctionalDependencySchema).max(24).default([]),
     privacyGuarantee: z
       .object({
         containsRawRows: z.literal(false),

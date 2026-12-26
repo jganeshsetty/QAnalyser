@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS job_files (
   relative_path TEXT NOT NULL,
   file_name TEXT NOT NULL,
   content_type TEXT NOT NULL,
-  file_format TEXT NOT NULL CHECK (file_format IN ('csv', 'tsv', 'parquet', 'jsonl', 'json')),
+  file_format TEXT NOT NULL CHECK (file_format IN ('csv', 'tsv', 'xlsx', 'parquet', 'jsonl', 'json')),
   size_bytes INTEGER NOT NULL,
   part_size_bytes INTEGER NOT NULL,
   total_parts INTEGER NOT NULL,

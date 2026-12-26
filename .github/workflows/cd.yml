@@ -72,7 +72,8 @@ jobs:
               "set -eu",
               "sudo -u ubuntu git -C /opt/qanalyser fetch origin main",
               "sudo -u ubuntu git -C /opt/qanalyser reset --hard origin/main",
-              "cd /opt/qanalyser/deploy/aws && docker compose up -d --build --remove-orphans --wait --wait-timeout 240",
+              "test -f /opt/qanalyser/deploy/aws/.env.aws || (echo 'Missing /opt/qanalyser/deploy/aws/.env.aws' && exit 1)",
+              "cd /opt/qanalyser/deploy/aws && docker compose --env-file .env.aws up -d --build --remove-orphans --wait --wait-timeout 240",
               "docker image prune -f"
             ]
           }')

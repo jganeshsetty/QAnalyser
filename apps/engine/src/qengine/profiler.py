@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections import Counter
+from pathlib import Path
 from typing import Callable
 
 import duckdb
@@ -13,11 +14,13 @@ import duckdb
 from qengine.models import (
     DISGUISED_NULL_TOKENS,
     LOWER_DISGUISED_NULL_TOKENS,
+    AlgebraicInvariant,
     ColumnProfile,
     DatasetFingerprint,
     DisguisedNullCount,
     DomainConstraint,
     FileSummaryStats,
+    FunctionalDependency,
     HistogramBin,
     InputManifestFile,
     NumericStats,
@@ -33,8 +36,11 @@ from qengine.pii import (
     is_sensitive_identifier_column,
 )
 from qengine.storage import (
+    LocalStorageBackend,
+    S3StorageBackend,
     StorageBackend,
     build_reader_sql,
+    materialize_robust_tabular_csv,
     quote_ident_readonly,
     quote_sql_literal,
 )
@@ -222,25 +228,28 @@ def normalized_text_expr(col_sql: str) -> str:
 
 
 def safe_double_expr(col_sql: str) -> str:
-    """Parse formatted numeric strings ('$1,234.50', '€99', '(42.5)', '45%') into DOUBLE."""
+    """Parse formatted numeric strings ('$1,234.50', '€99', '(42.5)', '45%') into finite DOUBLE (never Inf/NaN)."""
     s = normalized_text_expr(col_sql)
     stripped = (
         f"CASE WHEN left({s}, 1) = '(' AND right({s}, 1) = ')' "
         f"THEN concat('-', regexp_replace(substring({s}, 2, length({s}) - 2), '[\\$€£₹,%\\s]', '', 'g')) "
         f"ELSE regexp_replace({s}, '[\\$€£₹,%\\s]', '', 'g') END"
     )
-    return f"TRY_CAST(CASE WHEN regexp_matches({s}, '{NUMERIC_CLEAN_REGEX}') THEN {stripped} ELSE {s} END AS DOUBLE)"
+    # CRITICAL: ELSE NULL + isfinite prevents 'Inf'/'NaN'/'infinity' strings from becoming non-finite floats.
+    parsed = f"TRY_CAST(CASE WHEN regexp_matches({s}, '{NUMERIC_CLEAN_REGEX}') THEN {stripped} ELSE NULL END AS DOUBLE)"
+    return f"CASE WHEN isfinite({parsed}) THEN {parsed} ELSE NULL END"
 
 
 def safe_bigint_expr(col_sql: str) -> str:
-    """Parse integer strings (including commas, accounting negatives, or '.0') into BIGINT."""
+    """Parse strict integer strings (commas, accounting negatives, or '.0') into BIGINT without rounding decimals."""
     s = normalized_text_expr(col_sql)
     stripped = (
         f"CASE WHEN left({s}, 1) = '(' AND right({s}, 1) = ')' "
         f"THEN concat('-', regexp_replace(regexp_replace(substring({s}, 2, length({s}) - 2), ',', '', 'g'), '\\.0+$', '')) "
         f"ELSE regexp_replace(regexp_replace({s}, ',', '', 'g'), '\\.0+$', '') END"
     )
-    return f"TRY_CAST(CASE WHEN regexp_matches({s}, '{BIGINT_CLEAN_REGEX}') THEN {stripped} ELSE {s} END AS BIGINT)"
+    # CRITICAL: ELSE NULL prevents DuckDB TRY_CAST('1.5' AS BIGINT) from silently rounding decimals to 2.
+    return f"TRY_CAST(CASE WHEN regexp_matches({s}, '{BIGINT_CLEAN_REGEX}') THEN {stripped} ELSE NULL END AS BIGINT)"
 
 
 def _normalize_duckdb_type(raw_type: str) -> str:
@@ -384,7 +393,8 @@ def _infer_column_type_from_counts(
 
     if not is_sensitive and bool_hits / valid_count >= 0.90:
         return "VARCHAR", "BOOLEAN"
-    if not is_sensitive and int_hits / valid_count >= 0.85:
+    # Never cast to BIGINT if ANY valid numeric value has a non-zero fractional part.
+    if not is_sensitive and int_hits > 0 and int_hits == double_hits and int_hits / valid_count >= 0.80:
         return "VARCHAR", "BIGINT"
     if not is_sensitive and double_hits / valid_count >= 0.80:
         return "VARCHAR", "DOUBLE"
@@ -724,7 +734,9 @@ def profile_unified_table(
         disguised_items.sort(key=lambda item: item.count, reverse=True)
         disguised_items = disguised_items[:12]
 
-        # Infer natural & suggested type.
+        # Infer natural & suggested type. Keep col_inferred tied to the actual DuckDB column
+        # type (native_type) so VARCHAR columns read with all_varchar=true always trigger casting
+        # and date standardization rules in Pass 2 instead of silently skipping them.
         if native_type != "VARCHAR":
             col_inferred = native_type
             suggested_type = None
@@ -738,10 +750,6 @@ def profile_unified_table(
                 date_hits=date_hits,
                 ts_hits=ts_hits,
             )
-            if inferred_type != "VARCHAR":
-                col_inferred = inferred_type
-                if suggested_type == inferred_type:
-                    suggested_type = None
 
         effective_type = suggested_type or col_inferred
         pii_signals = _profile_column_pii(conn, table_sql, col, total_rows)
@@ -926,6 +934,7 @@ def profile_unified_table(
                 dominant_value_share=dominant_value_share,
                 is_key_candidate=is_key_candidate,
                 is_empty_or_junk=is_empty_or_junk,
+                has_fractional_values=(double_hits > int_hits),
                 pii_signals=pii_signals,
                 risk_level=risk_level_map[risk_rank],
                 risk_reasons=risk_reasons,
@@ -955,15 +964,229 @@ def profile_unified_table(
     )
 
 
+def _discover_algebraic_invariants(
+    conn: duckdb.DuckDBPyConnection,
+    table_sql: str,
+    columns: list[ColumnProfile],
+    total_rows: int,
+) -> list[AlgebraicInvariant]:
+    """Discover row-level a * b == c and a + b == c equations purely inside DuckDB (0 raw values exposed)."""
+    if total_rows < 10:
+        return []
+    num_cols = [
+        c.name
+        for c in columns
+        if not c.is_empty_or_junk
+        and not c.pii_signals
+        and (c.suggested_type or c.inferred_type) in ("BIGINT", "DOUBLE")
+        and not is_sensitive_identifier_column(c.name)
+    ][:12]
+    if len(num_cols) < 3:
+        return []
+
+    # Materialize clean numeric projections once for fast triple scanning.
+    aliases = {col: f"__n{i}" for i, col in enumerate(num_cols)}
+    proj = ", ".join(
+        f"{safe_double_expr(quote_ident_readonly(col))} AS {aliases[col]}"
+        for col in num_cols
+    )
+    conn.execute(f"CREATE OR REPLACE TEMP TABLE _qalg_probe AS SELECT {proj} FROM {table_sql}")
+    found: list[AlgebraicInvariant] = []
+    try:
+        for ci, col_c in enumerate(num_cols):
+            ac = aliases[col_c]
+            for i, col_a in enumerate(num_cols):
+                if i == ci:
+                    continue
+                aa = aliases[col_a]
+                for j in range(i + 1, len(num_cols)):
+                    if j == ci:
+                        continue
+                    col_b = num_cols[j]
+                    ab = aliases[col_b]
+                    for op in ("multiply", "add"):
+                        pred = f"({aa} * {ab})" if op == "multiply" else f"({aa} + {ab})"
+                        triv_expr = (
+                            f"(abs({aa} - 1.0) <= 1e-6 OR abs({ab} - 1.0) <= 1e-6)"
+                            if op == "multiply"
+                            else f"(abs({aa}) <= 1e-6 OR abs({ab}) <= 1e-6)"
+                        )
+                        rec_a_expr = (
+                            f"({aa} IS NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND abs({ab}) > 1e-9)"
+                            if op == "multiply"
+                            else f"({aa} IS NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL)"
+                        )
+                        rec_b_expr = (
+                            f"({ab} IS NULL AND {aa} IS NOT NULL AND {ac} IS NOT NULL AND abs({aa}) > 1e-9)"
+                            if op == "multiply"
+                            else f"({ab} IS NULL AND {aa} IS NOT NULL AND {ac} IS NOT NULL)"
+                        )
+                        row = conn.execute(
+                            f"""
+                            SELECT
+                                COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL)::BIGINT,
+                                COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND abs({pred} - {ac}) <= GREATEST(1e-4, abs({pred}) * 1e-4))::BIGINT,
+                                COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND {triv_expr})::BIGINT,
+                                COUNT(*) FILTER (WHERE {rec_a_expr})::BIGINT,
+                                COUNT(*) FILTER (WHERE {rec_b_expr})::BIGINT,
+                                COUNT(*) FILTER (WHERE {ac} IS NULL AND {aa} IS NOT NULL AND {ab} IS NOT NULL)::BIGINT
+                            FROM _qalg_probe
+                            """
+                        ).fetchone()
+                        if not row:
+                            continue
+                        complete, matches, trivial, rec_a, rec_b, rec_c = (int(x or 0) for x in row)
+                        if complete < 10 or (trivial / complete) > 0.90:
+                            continue
+                        rate = matches / complete
+                        if rate >= 0.98:
+                            found.append(
+                                AlgebraicInvariant(
+                                    op=op,  # type: ignore[arg-type]
+                                    col_a=col_a,
+                                    col_b=col_b,
+                                    col_c=col_c,
+                                    complete_rows=complete,
+                                    match_rate=round(rate, 6),
+                                    recoverable_a=rec_a,
+                                    recoverable_b=rec_b,
+                                    recoverable_c=rec_c,
+                                )
+                            )
+    finally:
+        conn.execute("DROP TABLE IF EXISTS _qalg_probe")
+    return found[:24]
+
+
+def _discover_functional_dependencies(
+    conn: duckdb.DuckDBPyConnection,
+    table_sql: str,
+    columns: list[ColumnProfile],
+    total_rows: int,
+) -> list[FunctionalDependency]:
+    """Discover 100%-pure N:1 / 1:1 functional dependencies X -> Y purely inside DuckDB (0 raw literals exposed)."""
+    if total_rows < 20:
+        return []
+    det_candidates = [
+        c
+        for c in columns
+        if not c.is_empty_or_junk
+        and not c.pii_signals
+        and not c.is_key_candidate
+        and (c.suggested_type or c.inferred_type) == "VARCHAR"
+        and 2 <= c.approx_distinct <= 500
+    ][:12]
+    dep_candidates = [
+        c
+        for c in columns
+        if not c.is_empty_or_junk
+        and not c.pii_signals
+        and not c.is_key_candidate
+        and (c.suggested_type or c.inferred_type) in ("VARCHAR", "BIGINT", "DOUBLE")
+    ][:16]
+    found: list[FunctionalDependency] = []
+
+    for det in det_candidates:
+        qdet = quote_ident_readonly(det.name)
+        det_trim = normalized_text_expr(qdet)
+        det_low = f"lower({det_trim})"
+        det_valid = _non_disguised_predicate(det_trim)
+        for dep in dep_candidates:
+            if dep.name == det.name:
+                continue
+            qdep = quote_ident_readonly(dep.name)
+            dep_eff = dep.suggested_type or dep.inferred_type
+            if dep_eff in ("BIGINT", "DOUBLE"):
+                dep_norm = f"CAST({safe_double_expr(qdep)} AS VARCHAR)"
+                dep_valid = f"({safe_double_expr(qdep)} IS NOT NULL AND isfinite({safe_double_expr(qdep)}))"
+            else:
+                dt = normalized_text_expr(qdep)
+                dl = f"lower({dt})"
+                dep_norm = dl
+                dep_valid = _non_disguised_predicate(dt)
+
+            row = conn.execute(
+                f"""
+                WITH pairs AS (
+                    SELECT {det_low} AS __x, {dep_norm} AS __y
+                    FROM {table_sql}
+                    WHERE {det_valid} AND {dep_valid}
+                ),
+                fwd AS (
+                    SELECT __x, COUNT(DISTINCT __y)::BIGINT AS ycnt
+                    FROM pairs
+                    GROUP BY __x
+                ),
+                rev AS (
+                    SELECT __y, COUNT(DISTINCT __x)::BIGINT AS xcnt
+                    FROM pairs
+                    GROUP BY __y
+                )
+                SELECT
+                    (SELECT COUNT(*)::BIGINT FROM pairs),
+                    (SELECT COUNT(*)::BIGINT FROM fwd),
+                    (SELECT COUNT(*) FILTER (WHERE ycnt = 1)::BIGINT FROM fwd),
+                    (SELECT COUNT(*)::BIGINT FROM rev),
+                    (SELECT COUNT(*) FILTER (WHERE xcnt = 1)::BIGINT FROM rev)
+                """
+            ).fetchone()
+            if not row:
+                continue
+            complete, dist_x, pure_x, dist_y, rev_uniq = (int(v or 0) for v in row)
+            if complete < 20 or dist_x < 2 or dist_y < 2:
+                continue
+            if (complete / dist_x) < 2.0:
+                continue
+            purity = pure_x / dist_x
+            if purity < 1.0:
+                continue
+
+            rec_row = conn.execute(
+                f"""
+                WITH valid_pairs AS (
+                    SELECT {det_low} AS __x, {dep_norm} AS __y
+                    FROM {table_sql}
+                    WHERE {det_valid} AND {dep_valid}
+                ),
+                fwd_keys AS (SELECT DISTINCT __x FROM valid_pairs),
+                rev_uniq_keys AS (
+                    SELECT __y FROM valid_pairs GROUP BY __y HAVING COUNT(DISTINCT __x) = 1
+                )
+                SELECT
+                    (SELECT COUNT(*)::BIGINT FROM {table_sql} WHERE {det_valid} AND NOT ({dep_valid}) AND {det_low} IN (SELECT __x FROM fwd_keys)),
+                    (SELECT COUNT(*)::BIGINT FROM {table_sql} WHERE NOT ({det_valid}) AND {dep_valid} AND {dep_norm} IN (SELECT __y FROM rev_uniq_keys))
+                """
+            ).fetchone()
+            rec_dep = int(rec_row[0] or 0) if rec_row else 0
+            rec_det = int(rec_row[1] or 0) if rec_row else 0
+            found.append(
+                FunctionalDependency(
+                    determinant=det.name,
+                    dependent=dep.name,
+                    complete_rows=complete,
+                    distinct_determinants=dist_x,
+                    purity=round(purity, 6),
+                    reverse_unique_count=rev_uniq,
+                    recoverable_dependent=rec_dep,
+                    recoverable_determinant_unique=rec_det,
+                )
+            )
+    return found[:24]
+
+
 def build_unified_raw_view(
     conn: duckdb.DuckDBPyConnection,
     storage: StorageBackend,
     files: list[InputManifestFile],
     *,
     view_name: str = "unified_raw",
+    temp_dir: Path | None = None,
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> tuple[list[FileSummaryStats], list[SchemaDriftEvent], dict[str, int], dict[str, str]]:
     """Inspect every file individually, strip UTF-8 BOM from headers, compute drift, and union."""
+    from pathlib import Path
+    import tempfile
+
     file_summaries: list[FileSummaryStats] = []
     per_file_columns: list[tuple[InputManifestFile, list[str]]] = []
     col_presence: Counter[str] = Counter()
@@ -971,23 +1194,59 @@ def build_unified_raw_view(
     col_type_files: dict[str, list[str]] = {}
     union_selects: list[str] = []
 
+    norm_dir = (temp_dir / "_qnorm_inputs") if temp_dir is not None else Path(tempfile.mkdtemp(prefix="qnorm_"))
+
     total_files = len(files)
     for idx, f in enumerate(files):
+        effective_format = f.file_format
         uri = storage.duckdb_uri_for_key(f.object_key)
-        raw_reader = build_reader_sql(uri, f.file_format, all_varchar=True)
+        if isinstance(storage, LocalStorageBackend):
+            src_path = storage.resolve_path(f.object_key)
+            mat = materialize_robust_tabular_csv(src_path, f.file_format, norm_dir)
+            if mat is not None:
+                uri = mat.as_posix()
+                effective_format = "csv"
+        elif isinstance(storage, S3StorageBackend) and f.file_format == "xlsx":
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            dl_path = norm_dir / f"s3_{idx}.xlsx"
+            storage._client.download_file(storage.bucket, f.object_key, str(dl_path))
+            mat = materialize_robust_tabular_csv(dl_path, "xlsx", norm_dir)
+            if mat is not None:
+                uri = mat.as_posix()
+                effective_format = "csv"
+
+        raw_reader = build_reader_sql(uri, effective_format, all_varchar=True)
         temp_view = f"_file_raw_{idx}"
-        conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {raw_reader}")
+        try:
+            conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {raw_reader}")
+            row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
+        except duckdb.Error as first_err:
+            if effective_format in ("csv", "tsv"):
+                if "parallel=false" in str(first_err).lower() or "quoted new lines" in str(first_err).lower():
+                    no_par_reader = raw_reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
+                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {no_par_reader}")
+                    try:
+                        row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
+                    except duckdb.Error:
+                        fallback_reader = no_par_reader.replace("ignore_errors=false", "ignore_errors=true")
+                        conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {fallback_reader}")
+                        row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
+                else:
+                    fallback_reader = raw_reader.replace("ignore_errors=false", "ignore_errors=true")
+                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {fallback_reader}")
+                    row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
+            else:
+                raise
 
         desc = conn.execute(f"DESCRIBE SELECT * FROM {temp_view}").fetchall()
         raw_cols = [str(r[0]) for r in desc]
         # Strip invisible UTF-8 BOM from column headers only; keep raw text intact for Phase 2 rename_column.
         clean_cols = [c.replace("\ufeff", "").strip() or f"col_{ci + 1}" for ci, c in enumerate(raw_cols)]
-        row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
         row_cnt = int(row_cnt_res[0] or 0) if row_cnt_res else 0
 
-        if f.file_format in ("csv", "tsv"):
+        if effective_format in ("csv", "tsv"):
             try:
-                typed_reader = build_reader_sql(uri, f.file_format, all_varchar=False)
+                typed_reader = build_reader_sql(uri, effective_format, all_varchar=False)
                 typed_desc = conn.execute(f"DESCRIBE SELECT * FROM {typed_reader}").fetchall()
                 file_types = {
                     str(r[0]).replace("\ufeff", "").strip() or f"col_{ci + 1}": _normalize_duckdb_type(str(r[1]))
@@ -1103,6 +1362,7 @@ def run_pass1_profile(
     job_id: str,
     files: list[InputManifestFile],
     max_fingerprint_bytes: int = 24_000,
+    temp_dir: Path | None = None,
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> DatasetFingerprint:
     """Execute full Pass 1 profiling (0 LLM tokens) and return validated metadata-only DatasetFingerprint."""
@@ -1111,6 +1371,7 @@ def run_pass1_profile(
         storage,
         files,
         view_name="unified_raw",
+        temp_dir=temp_dir,
         progress_cb=progress_cb,
     )
 
@@ -1136,6 +1397,9 @@ def run_pass1_profile(
         drift_event_count=len(drift_events),
     )
 
+    algebraic_invariants = _discover_algebraic_invariants(conn, "unified_raw", columns, total_rows)
+    functional_dependencies = _discover_functional_dependencies(conn, "unified_raw", columns, total_rows)
+
     total_bytes = sum(f.size_bytes for f in files)
     fp = DatasetFingerprint(
         schema_version="1.0",
@@ -1155,6 +1419,8 @@ def run_pass1_profile(
         schema_drift=drift_events,
         file_summaries=file_summaries[:200],
         columns=columns[:256],
+        algebraic_invariants=algebraic_invariants,
+        functional_dependencies=functional_dependencies,
         privacy_guarantee=PrivacyGuarantee(
             contains_raw_rows=False,
             contains_sample_values=False,

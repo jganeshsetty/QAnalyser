@@ -78,7 +78,7 @@ class StrictCamelModel(BaseModel):
 # Enumerations mirroring packages/contracts/src/{jobs,fingerprint,recipe}.ts
 # ---------------------------------------------------------------------------
 
-SupportedFileFormat = Literal["csv", "tsv", "parquet", "jsonl", "json"]
+SupportedFileFormat = Literal["csv", "tsv", "xlsx", "parquet", "jsonl", "json"]
 
 EventLevel = Literal["info", "warning", "error", "metric"]
 
@@ -263,6 +263,9 @@ WHITELISTED_CLEANING_OPS: frozenset[str] = frozenset(
         "resolve_invalid_values",
         "clip_outliers_iqr",
         "filter_outlier_iqr",
+        "flag_outliers_iqr",
+        "recover_algebraic",
+        "recover_functional_dep",
         "drop_exact_duplicates",
         "deduplicate_by_keys",
         "mask_pii",
@@ -374,6 +377,7 @@ class ColumnProfile(StrictCamelModel):
     dominant_value_share: float | None = Field(default=None, ge=0.0, le=1.0)
     is_key_candidate: bool = False
     is_empty_or_junk: bool = False
+    has_fractional_values: bool = False
     pii_signals: list[PiiSignal] = Field(max_length=7)
     risk_level: Literal["low", "medium", "high", "critical"]
     risk_reasons: list[str] = Field(max_length=6)
@@ -410,6 +414,29 @@ class PrivacyGuarantee(StrictCamelModel):
     contains_pii_literals: Literal[False] = False
 
 
+class AlgebraicInvariant(StrictCamelModel):
+    op: Literal["multiply", "add"]
+    col_a: str = Field(min_length=1, max_length=128)
+    col_b: str = Field(min_length=1, max_length=128)
+    col_c: str = Field(min_length=1, max_length=128)
+    complete_rows: int = Field(ge=0)
+    match_rate: float = Field(ge=0.0, le=1.0)
+    recoverable_a: int = Field(default=0, ge=0)
+    recoverable_b: int = Field(default=0, ge=0)
+    recoverable_c: int = Field(default=0, ge=0)
+
+
+class FunctionalDependency(StrictCamelModel):
+    determinant: str = Field(min_length=1, max_length=128)
+    dependent: str = Field(min_length=1, max_length=128)
+    complete_rows: int = Field(ge=0)
+    distinct_determinants: int = Field(ge=0)
+    purity: float = Field(ge=0.0, le=1.0)
+    reverse_unique_count: int = Field(default=0, ge=0)
+    recoverable_dependent: int = Field(default=0, ge=0)
+    recoverable_determinant_unique: int = Field(default=0, ge=0)
+
+
 class DatasetFingerprint(StrictCamelModel):
     schema_version: Literal["1.0"] = "1.0"
     job_id: str = Field(min_length=1)
@@ -428,6 +455,8 @@ class DatasetFingerprint(StrictCamelModel):
     schema_drift: list[SchemaDriftEvent] = Field(max_length=64)
     file_summaries: list[FileSummaryStats] = Field(max_length=200)
     columns: list[ColumnProfile] = Field(max_length=256)
+    algebraic_invariants: list[AlgebraicInvariant] = Field(default_factory=list, max_length=24)
+    functional_dependencies: list[FunctionalDependency] = Field(default_factory=list, max_length=24)
     privacy_guarantee: PrivacyGuarantee = Field(default_factory=PrivacyGuarantee)
 
     @field_validator("generated_at")
@@ -618,6 +647,51 @@ class FilterOutlierIqrRule(_RuleMeta):
         return float(v)
 
 
+class FlagOutliersIqrRule(_RuleMeta):
+    op: Literal["flag_outliers_iqr"] = "flag_outliers_iqr"
+    column: SafeColumnName
+    multiplier: float = Field(default=1.5, ge=1.5, le=5.0)
+
+    @field_validator("column")
+    @classmethod
+    def _safe_col(cls, v: str) -> str:
+        return validate_safe_column_name(v)
+
+    @field_validator("multiplier")
+    @classmethod
+    def _finite_mult(cls, v: float) -> float:
+        if isinstance(v, bool) or not math.isfinite(v):
+            raise ValueError("IQR multiplier must be a finite number")
+        return float(v)
+
+
+class RecoverAlgebraicRule(_RuleMeta):
+    op: Literal["recover_algebraic"] = "recover_algebraic"
+    relation: Literal["multiply", "add"]
+    col_a: SafeColumnName
+    col_b: SafeColumnName
+    col_c: SafeColumnName
+    min_match_rate: float = Field(default=0.98, ge=0.95, le=1.0)
+
+    @field_validator("col_a", "col_b", "col_c")
+    @classmethod
+    def _safe_cols(cls, v: str) -> str:
+        return validate_safe_column_name(v)
+
+
+class RecoverFunctionalDepRule(_RuleMeta):
+    op: Literal["recover_functional_dep"] = "recover_functional_dep"
+    determinant: SafeColumnName
+    dependent: SafeColumnName
+    bidirectional_unique: bool = True
+    min_purity: float = Field(default=1.0, ge=0.98, le=1.0)
+
+    @field_validator("determinant", "dependent")
+    @classmethod
+    def _safe_cols(cls, v: str) -> str:
+        return validate_safe_column_name(v)
+
+
 class DropExactDuplicatesRule(_RuleMeta):
     op: Literal["drop_exact_duplicates"] = "drop_exact_duplicates"
     columns: list[SafeColumnName] = Field(default_factory=list, max_length=64)
@@ -730,6 +804,9 @@ CleaningRule = Annotated[
         ResolveInvalidValuesRule,
         ClipOutliersIqrRule,
         FilterOutlierIqrRule,
+        FlagOutliersIqrRule,
+        RecoverAlgebraicRule,
+        RecoverFunctionalDepRule,
         DropExactDuplicatesRule,
         DeduplicateByKeysRule,
         MaskPiiRule,

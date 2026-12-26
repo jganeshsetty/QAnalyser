@@ -83,6 +83,21 @@ def _column_is_numeric(conn: duckdb.DuckDBPyConnection, table_name: str, col_nam
     return False
 
 
+def _column_is_integer(conn: duckdb.DuckDBPyConnection, table_name: str, col_name: str) -> bool:
+    for name, dtype, *_ in conn.execute(f"DESCRIBE SELECT * FROM {table_name}").fetchall():
+        if str(name) == col_name:
+            upper = str(dtype).upper()
+            return "INT" in upper and not any(k in upper for k in ("FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "REAL"))
+    return False
+
+
+def _column_dtype_str(conn: duckdb.DuckDBPyConnection, table_name: str, col_name: str) -> str:
+    for name, dtype, *_ in conn.execute(f"DESCRIBE SELECT * FROM {table_name}").fetchall():
+        if str(name) == col_name:
+            return str(dtype).upper()
+    return "VARCHAR"
+
+
 def _column_is_date(conn: duckdb.DuckDBPyConnection, table_name: str, col_name: str) -> bool:
     for name, dtype, *_ in conn.execute(f"DESCRIBE SELECT * FROM {table_name}").fetchall():
         if str(name) == col_name:
@@ -334,6 +349,213 @@ def _execute_step(
         curr_rows = _table_count(conn, next_table)
         return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
 
+    if step.kind == "flag_outliers_iqr":
+        assert step.target_column is not None and step.multiplier is not None
+        qcol = quote_ident(step.target_column)
+        num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
+        qrow = conn.execute(
+            f"""
+            WITH vals AS (
+                SELECT {num_expr} AS v
+                FROM {prev_table}
+                WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
+            )
+            SELECT COUNT(*)::BIGINT, approx_quantile(v, 0.25), approx_quantile(v, 0.75)
+            FROM vals
+            """
+        ).fetchone()
+        cnt = int(qrow[0] or 0) if qrow else 0
+        p25 = float(qrow[1]) if qrow and qrow[1] is not None and math.isfinite(float(qrow[1])) else None
+        p75 = float(qrow[2]) if qrow and qrow[2] is not None and math.isfinite(float(qrow[2])) else None
+        conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+        if cnt < 4 or p25 is None or p75 is None or (p75 - p25) <= 0:
+            return False, "Insufficient numeric variance for IQR flagging", 0, prev_rows, 0, False
+        iqr = p75 - p25
+        low = p25 - step.multiplier * iqr
+        high = p75 + step.multiplier * iqr
+        aff_row = conn.execute(
+            f"""
+            SELECT COUNT(*)::BIGINT FROM {prev_table}
+            WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
+              AND ({num_expr} < ? OR {num_expr} > ?)
+            """,
+            [low, high],
+        ).fetchone()
+        flagged = int(aff_row[0] or 0) if aff_row else 0
+        return True, None, flagged, prev_rows, 0, False
+
+    if step.kind == "recover_algebraic":
+        assert step.alg_relation in ("multiply", "add") and len(step.alg_cols) == 3
+        col_a, col_b, col_c = step.alg_cols
+        qa, qb, qc = quote_ident(col_a), quote_ident(col_b), quote_ident(col_c)
+        ea = f"CAST({qa} AS DOUBLE)" if _column_is_numeric(conn, prev_table, col_a) else safe_double_expr(qa)
+        eb = f"CAST({qb} AS DOUBLE)" if _column_is_numeric(conn, prev_table, col_b) else safe_double_expr(qb)
+        ec = f"CAST({qc} AS DOUBLE)" if _column_is_numeric(conn, prev_table, col_c) else safe_double_expr(qc)
+        int_a = _column_is_integer(conn, prev_table, col_a)
+        int_b = _column_is_integer(conn, prev_table, col_b)
+        int_c = _column_is_integer(conn, prev_table, col_c)
+        pred = f"({ea} * {eb})" if step.alg_relation == "multiply" else f"({ea} + {eb})"
+        chk = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) FILTER (WHERE {ea} IS NOT NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL)::BIGINT,
+                COUNT(*) FILTER (WHERE {ea} IS NOT NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({pred} - {ec}) <= GREATEST(1e-4, abs({pred}) * 1e-4))::BIGINT
+            FROM {prev_table}
+            """
+        ).fetchone()
+        complete, matches = (int(chk[0] or 0), int(chk[1] or 0)) if chk else (0, 0)
+        if complete < 10 or (matches / complete) < step.alg_min_match_rate:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return False, f"Invariant match rate below threshold ({matches}/{complete})", 0, prev_rows, 0, False
+
+        if step.alg_relation == "multiply":
+            cand_a = f"CASE WHEN {ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({eb}) > 1e-9 THEN ({ec} / {eb}) ELSE NULL END"
+            cand_b = f"CASE WHEN {eb} IS NULL AND {ea} IS NOT NULL AND {ec} IS NOT NULL AND abs({ea}) > 1e-9 THEN ({ec} / {ea}) ELSE NULL END"
+            cand_c = f"CASE WHEN {ec} IS NULL AND {ea} IS NOT NULL AND {eb} IS NOT NULL THEN ({ea} * {eb}) ELSE NULL END"
+        else:
+            cand_a = f"CASE WHEN {ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL THEN ({ec} - {eb}) ELSE NULL END"
+            cand_b = f"CASE WHEN {eb} IS NULL AND {ea} IS NOT NULL AND {ec} IS NOT NULL THEN ({ec} - {ea}) ELSE NULL END"
+            cand_c = f"CASE WHEN {ec} IS NULL AND {ea} IS NOT NULL AND {eb} IS NOT NULL THEN ({ea} + {eb}) ELSE NULL END"
+
+        def _wrap_target(raw_col_expr: str, num_col_expr: str, cand_expr: str, is_int: bool) -> str:
+            if is_int:
+                safe_cand = (
+                    f"CASE WHEN ({cand_expr}) IS NOT NULL AND abs(({cand_expr}) - round({cand_expr})) <= 1e-4 "
+                    f"THEN CAST(round({cand_expr}) AS BIGINT) ELSE NULL END"
+                )
+                return f"COALESCE(TRY_CAST({raw_col_expr} AS BIGINT), {safe_cand})"
+            return f"COALESCE({num_col_expr}, CASE WHEN ({cand_expr}) IS NOT NULL AND isfinite({cand_expr}) THEN round({cand_expr}, 6) ELSE NULL END)"
+
+        aff_row = conn.execute(
+            f"""
+            SELECT (
+                COUNT(*) FILTER (WHERE {ea} IS NULL AND ({cand_a}) IS NOT NULL)
+                + COUNT(*) FILTER (WHERE {eb} IS NULL AND ({cand_b}) IS NOT NULL)
+                + COUNT(*) FILTER (WHERE {ec} IS NULL AND ({cand_c}) IS NOT NULL)
+            )::BIGINT
+            FROM {prev_table}
+            """
+        ).fetchone()
+        affected = int(aff_row[0] or 0) if aff_row else 0
+
+        select_list = []
+        for c in cols:
+            if c == col_a:
+                select_list.append(f"{_wrap_target(qa, ea, cand_a, int_a)} AS {qa}")
+            elif c == col_b:
+                select_list.append(f"{_wrap_target(qb, eb, cand_b, int_b)} AS {qb}")
+            elif c == col_c:
+                select_list.append(f"{_wrap_target(qc, ec, cand_c, int_c)} AS {qc}")
+            else:
+                select_list.append(quote_raw_ident(c))
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}"
+        )
+        return True, None, affected, prev_rows, 0, False
+
+    if step.kind == "recover_functional_dep":
+        assert step.fd_determinant and step.fd_dependent
+        det_col, dep_col = step.fd_determinant, step.fd_dependent
+        qx, qy = quote_ident(det_col), quote_ident(dep_col)
+        dep_is_num = _column_is_numeric(conn, prev_table, dep_col)
+        dep_dtype = _column_dtype_str(conn, prev_table, dep_col)
+        x_norm = f"lower(trim(CAST({qx} AS VARCHAR)))"
+        x_valid = f"({qx} IS NOT NULL AND trim(CAST({qx} AS VARCHAR)) <> '')"
+        if dep_is_num:
+            y_key = f"CAST(CAST({qy} AS DOUBLE) AS VARCHAR)"
+            y_valid = f"({qy} IS NOT NULL AND isfinite(CAST({qy} AS DOUBLE)))"
+        else:
+            y_key = f"lower(trim(CAST({qy} AS VARCHAR)))"
+            y_valid = f"({qy} IS NOT NULL AND trim(CAST({qy} AS VARCHAR)) <> '')"
+
+        purity_row = conn.execute(
+            f"""
+            WITH pairs AS (
+                SELECT {x_norm} AS __x, {y_key} AS __y
+                FROM {prev_table}
+                WHERE {x_valid} AND {y_valid}
+            ),
+            fwd AS (
+                SELECT __x, COUNT(DISTINCT __y)::BIGINT AS ycnt FROM pairs GROUP BY __x
+            )
+            SELECT COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE ycnt = 1)::BIGINT FROM fwd
+            """
+        ).fetchone()
+        dist_x, pure_x = (int(purity_row[0] or 0), int(purity_row[1] or 0)) if purity_row else (0, 0)
+        if dist_x < 2 or (pure_x / dist_x) < step.fd_min_purity:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return False, f"FD purity below threshold ({pure_x}/{dist_x})", 0, prev_rows, 0, False
+
+        conn.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE _qfd_fwd AS
+            SELECT
+                {x_norm} AS __x,
+                MIN({qy}) AS __y_val
+            FROM {prev_table}
+            WHERE {x_valid} AND {y_valid}
+            GROUP BY 1
+            HAVING COUNT(DISTINCT {y_key}) = 1
+            """
+        )
+        if step.fd_bidirectional:
+            conn.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE _qfd_rev AS
+                SELECT
+                    {y_key} AS __y,
+                    MIN({qx}) AS __x_val
+                FROM {prev_table}
+                WHERE {x_valid} AND {y_valid}
+                GROUP BY 1
+                HAVING COUNT(DISTINCT {x_norm}) = 1
+                """
+            )
+            rev_join = f"LEFT JOIN _qfd_rev r ON {y_key.replace(qy, f't.{qy}')} = r.__y AND NOT ({x_valid.replace(qx, f't.{qx}')})"
+            x_expr = f"CASE WHEN NOT ({x_valid.replace(qx, f't.{qx}')}) AND r.__x_val IS NOT NULL THEN r.__x_val ELSE t.{qx} END"
+            aff_rev_sql = f"COUNT(*) FILTER (WHERE NOT ({x_valid.replace(qx, f't.{qx}')}) AND r.__x_val IS NOT NULL)"
+        else:
+            rev_join = ""
+            x_expr = f"t.{qx}"
+            aff_rev_sql = "0"
+
+        y_fill_val = f"CAST(f.__y_val AS {dep_dtype})" if dep_is_num else "f.__y_val"
+        y_expr = f"CASE WHEN NOT ({y_valid.replace(qy, f't.{qy}')}) AND f.__y_val IS NOT NULL THEN {y_fill_val} ELSE t.{qy} END"
+
+        aff_row = conn.execute(
+            f"""
+            SELECT (
+                COUNT(*) FILTER (WHERE NOT ({y_valid.replace(qy, f't.{qy}')}) AND f.__y_val IS NOT NULL)
+                + {aff_rev_sql}
+            )::BIGINT
+            FROM {prev_table} t
+            LEFT JOIN _qfd_fwd f ON {x_norm.replace(qx, f't.{qx}')} = f.__x AND NOT ({y_valid.replace(qy, f't.{qy}')})
+            {rev_join}
+            """
+        ).fetchone()
+        affected = int(aff_row[0] or 0) if aff_row else 0
+
+        select_list = []
+        for c in cols:
+            if c == det_col:
+                select_list.append(f"{x_expr} AS {qx}")
+            elif c == dep_col:
+                select_list.append(f"{y_expr} AS {qy}")
+            else:
+                select_list.append(f"t.{quote_raw_ident(c)}")
+        conn.execute(
+            f"""
+            CREATE OR REPLACE TEMP TABLE {next_table} AS
+            SELECT {', '.join(select_list)}
+            FROM {prev_table} t
+            LEFT JOIN _qfd_fwd f ON {x_norm.replace(qx, f't.{qx}')} = f.__x AND NOT ({y_valid.replace(qy, f't.{qy}')})
+            {rev_join}
+            """
+        )
+        conn.execute("DROP TABLE IF EXISTS _qfd_fwd")
+        conn.execute("DROP TABLE IF EXISTS _qfd_rev")
+        return True, None, affected, prev_rows, 0, False
+
     if step.kind == "impute_dynamic":
         assert step.target_column is not None
         qcol = quote_ident(step.target_column)
@@ -411,6 +633,7 @@ def _execute_step(
             conn.execute("DROP TABLE IF EXISTS _qgrp_fill")
             return True, None, affected, prev_rows, 0, False
 
+        is_int_col = _column_is_integer(conn, prev_table, step.target_column)
         val_row = conn.execute(
             f"SELECT {agg_sql} FROM {prev_table} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})"
         ).fetchone()
@@ -425,13 +648,19 @@ def _execute_step(
 
         aff_row = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {num_expr} IS NULL").fetchone()
         affected = int(aff_row[0] or 0) if aff_row else 0
+        if is_int_col:
+            fill_param: int | float = int(round(fill_val))
+            col_expr = f"(COALESCE({quote_ident(step.target_column)}, CAST(? AS BIGINT)))"
+        else:
+            fill_param = fill_val
+            col_expr = f"(COALESCE({num_expr}, ?))"
         select_list = [
-            f"(COALESCE({num_expr}, ?)) AS {quote_ident(c)}" if c == step.target_column else quote_raw_ident(c)
+            f"{col_expr} AS {quote_ident(c)}" if c == step.target_column else quote_raw_ident(c)
             for c in cols
         ]
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}",
-            [fill_val],
+            [fill_param],
         )
         return True, None, affected, prev_rows, 0, False
 
@@ -889,7 +1118,91 @@ def _verify_quality_gates(
             )
         )
 
-    # 8. Quality score delta gate.
+    # 8. Decimal precision preservation gate.
+    dec_fails = []
+    for c_prof in fingerprint_before.columns:
+        if c_prof.has_fractional_values and c_prof.name in live_cols:
+            if _column_is_integer(conn, final_table, c_prof.name):
+                dec_fails.append(c_prof.name)
+    gates.append(
+        QualityGateResult(
+            gate_name="valid_decimal_preservation",
+            passed=not dec_fails,
+            before_value="fractional check",
+            after_value="0 rounded" if not dec_fails else f"{len(dec_fails)} col(s) truncated",
+            detail="All columns with raw decimals kept floating-point precision."
+            if not dec_fails
+            else f"Decimal columns unexpectedly cast to integer: {dec_fails}",
+        )
+    )
+
+    # 9. Algebraic invariant consistency gate (only when invariants were discovered).
+    alg_steps = [s for s, ok in applied_steps if s.kind == "recover_algebraic" and ok]
+    if alg_steps:
+        alg_fails = []
+        for s in alg_steps:
+            ca, cb, cc = s.alg_cols
+            if not all(c in live_cols for c in (ca, cb, cc)):
+                continue
+            qa, qb, qc = quote_ident(ca), quote_ident(cb), quote_ident(cc)
+            ea = f"CAST({qa} AS DOUBLE)" if _column_is_numeric(conn, final_table, ca) else safe_double_expr(qa)
+            eb = f"CAST({qb} AS DOUBLE)" if _column_is_numeric(conn, final_table, cb) else safe_double_expr(qb)
+            ec = f"CAST({qc} AS DOUBLE)" if _column_is_numeric(conn, final_table, cc) else safe_double_expr(qc)
+            pred = f"({ea} * {eb})" if s.alg_relation == "multiply" else f"({ea} + {eb})"
+            row = conn.execute(
+                f"""
+                SELECT
+                    COUNT(*) FILTER (WHERE {ea} IS NOT NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL)::BIGINT,
+                    COUNT(*) FILTER (WHERE {ea} IS NOT NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({pred} - {ec}) <= GREATEST(1e-4, abs({pred}) * 1e-4))::BIGINT
+                FROM {final_table}
+                """
+            ).fetchone()
+            tot_c, ok_c = (int(row[0] or 0), int(row[1] or 0)) if row else (0, 0)
+            rate = (ok_c / tot_c) if tot_c else 1.0
+            if rate < s.alg_min_match_rate:
+                alg_fails.append(f"{ca},{cb}->{cc}: {rate * 100:.2f}%")
+        gates.append(
+            QualityGateResult(
+                gate_name="algebraic_invariant_consistency",
+                passed=not alg_fails,
+                before_value=f"{len(alg_steps)} invariant(s)",
+                after_value="preserved" if not alg_fails else f"{len(alg_fails)} regressed",
+                detail="All discovered algebraic invariants preserved after cleaning."
+                if not alg_fails
+                else f"Regressed invariants: {alg_fails}",
+            )
+        )
+
+    # 10. Unresolved null documentation gate (explicitly documents blank dates & remaining nulls).
+    unresolved_dates = []
+    unresolved_other = []
+    for c_name in sorted(live_cols):
+        qc = quote_ident(c_name)
+        nr = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {final_table} WHERE {qc} IS NULL").fetchone()
+        n_cnt = int(nr[0] or 0) if nr else 0
+        if n_cnt <= 0:
+            continue
+        if _column_is_date(conn, final_table, c_name):
+            unresolved_dates.append(f"{c_name}={n_cnt}")
+        else:
+            unresolved_other.append(f"{c_name}={n_cnt}")
+    summary_notes = unresolved_dates + unresolved_other
+    gates.append(
+        QualityGateResult(
+            gate_name="unresolved_null_documentation",
+            passed=True,
+            before_value="null audit",
+            after_value=", ".join(summary_notes)[:80] if summary_notes else "0 unresolved nulls",
+            detail=(
+                f"Unresolved missing values preserved as NULL and documented (dates={unresolved_dates or 'none'}; "
+                f"other={unresolved_other[:6] or 'none'}) to avoid fabricating values or skewing distributions."
+            )[:240]
+            if summary_notes
+            else "All columns complete with zero unresolved NULL values.",
+        )
+    )
+
+    # 11. Quality score delta gate.
     improved = quality_score_after >= fingerprint_before.quality_score_before
     gates.append(
         QualityGateResult(
@@ -943,11 +1256,18 @@ def run_execute_job(
                     conn,
                     storage,
                     job_id=job_id,
-                    files=files,
+                    files=manifest_files,
                     max_fingerprint_bytes=settings.fingerprint_max_bytes,
+                    temp_dir=session.temp_dir,
                 )
             else:
-                build_unified_raw_view(conn, storage, files, view_name="unified_raw")
+                build_unified_raw_view(
+                    conn,
+                    storage,
+                    files,
+                    view_name="unified_raw",
+                    temp_dir=session.temp_dir,
+                )
 
             initial_cols = _table_columns(conn, "unified_raw")
             rows_input = _table_count(conn, "unified_raw")
@@ -982,7 +1302,61 @@ def run_execute_job(
             renamed_to_orig: dict[str, str] = {}
             total_steps = len(plan.steps)
 
-            for idx, step in enumerate(plan.steps):
+            idx = 0
+            while idx < total_steps:
+                step = plan.steps[idx]
+                if step.kind in ("recover_functional_dep", "recover_algebraic"):
+                    block_start = idx
+                    while idx < total_steps and plan.steps[idx].kind in (
+                        "recover_functional_dep",
+                        "recover_algebraic",
+                    ):
+                        idx += 1
+                    block = plan.steps[block_start:idx]
+                    block_affected = {s.rule.id: 0 for s in block}
+                    block_applied = {s.rule.id: False for s in block}
+                    block_reason: dict[str, str | None] = {s.rule.id: None for s in block}
+                    for pass_i in range(3):
+                        pass_delta = 0
+                        for sub_i, bstep in enumerate(block):
+                            next_table = f"_qstep_{block_start}_{pass_i}_{sub_i}"
+                            ap, sk_r, aff, next_rows, _, _ = _execute_step(
+                                conn, bstep, current_table, next_table, curr_rows
+                            )
+                            if ap:
+                                block_applied[bstep.rule.id] = True
+                                block_affected[bstep.rule.id] += aff
+                                pass_delta += aff
+                            elif not block_applied[bstep.rule.id]:
+                                block_reason[bstep.rule.id] = sk_r
+                            if current_table.startswith("_qstep_"):
+                                conn.execute(f"DROP TABLE IF EXISTS {current_table}")
+                            current_table = next_table
+                            curr_rows = next_rows
+                        if pass_delta == 0:
+                            break
+                    for bstep in block:
+                        ap_flag = block_applied[bstep.rule.id]
+                        executed_steps.append((bstep, ap_flag))
+                        if ap_flag and bstep.target_column:
+                            ops_by_col.setdefault(bstep.target_column, []).append(bstep.rule.op)
+                        applied_audits.append(
+                            AppliedRuleAudit(
+                                rule_id=bstep.rule.id,
+                                op=bstep.rule.op,
+                                column=bstep.target_column,
+                                category=bstep.rule.category,
+                                rationale=bstep.rule.rationale,
+                                applied=ap_flag,
+                                skipped_reason=None if ap_flag else block_reason[bstep.rule.id],
+                                rows_affected=block_affected[bstep.rule.id],
+                            )
+                        )
+                    if progress_cb and total_steps > 0:
+                        pct = 15 + int((idx / total_steps) * 50)
+                        progress_cb(pct, "cleaning", f"Completed deterministic recovery ({len(block)} rule(s))")
+                    continue
+
                 next_table = f"_qstep_{idx}"
                 applied, skipped_reason, affected, next_rows, pii_delta, is_dedup = _execute_step(
                     conn, step, current_table, next_table, curr_rows
@@ -1015,13 +1389,14 @@ def run_execute_job(
                     conn.execute(f"DROP TABLE IF EXISTS {current_table}")
                 current_table = next_table
                 curr_rows = next_rows
+                idx += 1
 
                 if progress_cb and total_steps > 0:
-                    pct = 15 + int(((idx + 1) / total_steps) * 50)
+                    pct = 15 + int((idx / total_steps) * 50)
                     progress_cb(
                         pct,
                         "cleaning",
-                        f"Applied rule {idx + 1}/{total_steps}: {step.rule.op}"
+                        f"Applied rule {idx}/{total_steps}: {step.rule.op}"
                         + (f" on {step.target_column}" if step.target_column else ""),
                     )
 

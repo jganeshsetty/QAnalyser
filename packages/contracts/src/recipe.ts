@@ -162,6 +162,29 @@ export const CleaningRuleSchema = z.discriminatedUnion("op", [
   }).strict(),
 
   RuleMetaSchema.extend({
+    op: z.literal("flag_outliers_iqr"),
+    column: SafeColumnNameSchema,
+    multiplier: z.number().finite().min(1.5).max(5.0).default(1.5),
+  }).strict(),
+
+  RuleMetaSchema.extend({
+    op: z.literal("recover_algebraic"),
+    relation: z.enum(["multiply", "add"]),
+    colA: SafeColumnNameSchema,
+    colB: SafeColumnNameSchema,
+    colC: SafeColumnNameSchema,
+    minMatchRate: z.number().min(0.95).max(1.0).default(0.98),
+  }).strict(),
+
+  RuleMetaSchema.extend({
+    op: z.literal("recover_functional_dep"),
+    determinant: SafeColumnNameSchema,
+    dependent: SafeColumnNameSchema,
+    bidirectionalUnique: z.boolean().default(true),
+    minPurity: z.number().min(0.98).max(1.0).default(1.0),
+  }).strict(),
+
+  RuleMetaSchema.extend({
     op: z.literal("drop_exact_duplicates"),
     columns: z.array(SafeColumnNameSchema).max(64).default([]),
   }).strict(),
@@ -252,6 +275,9 @@ export const WHITELISTED_CLEANING_OPS = new Set<string>([
   "resolve_invalid_values",
   "clip_outliers_iqr",
   "filter_outlier_iqr",
+  "flag_outliers_iqr",
+  "recover_algebraic",
+  "recover_functional_dep",
   "drop_exact_duplicates",
   "deduplicate_by_keys",
   "mask_pii",

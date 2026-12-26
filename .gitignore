@@ -24,6 +24,8 @@ tmp/
 *.duckdb
 *.duckdb.wal
 .qanalysis-local/
+tests/benchmark_datasets/
+tests/outputs/
 
 # OS / Editor
 .DS_Store

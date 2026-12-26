@@ -76,6 +76,9 @@ StepKind = Literal[
     "resolve_invalid",
     "clip_outliers_iqr",
     "filter_outlier_iqr",
+    "flag_outliers_iqr",
+    "recover_algebraic",
+    "recover_functional_dep",
     "impute_dynamic",
     "dedup_exact",
     "dedup_keys",
@@ -114,6 +117,13 @@ class CompiledStep:
     bin_count: int = 3
     bin_strategy: str = "quantile"
     max_categories: int = 8
+    alg_relation: str | None = None
+    alg_cols: tuple[str, ...] = ()
+    alg_min_match_rate: float = 0.98
+    fd_determinant: str | None = None
+    fd_dependent: str | None = None
+    fd_bidirectional: bool = True
+    fd_min_purity: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -488,6 +498,66 @@ def compile_recipe(
                     target_column=rule.column,
                     multiplier=float(rule.multiplier),
                     display_sql=f"FILTER_IQR({qcol}, k={rule.multiplier})",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "flag_outliers_iqr":
+            qcol = require_col(rule.column)
+            if not (1.5 <= rule.multiplier <= 5.0):
+                raise UnsafeRecipeError(f"IQR multiplier out of safe range: {rule.multiplier}")
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="flag_outliers_iqr",
+                    target_column=rule.column,
+                    multiplier=float(rule.multiplier),
+                    display_sql=f"FLAG_IQR({qcol}, k={rule.multiplier})",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "recover_algebraic":
+            qa = require_col(rule.col_a)
+            qb = require_col(rule.col_b)
+            qc = require_col(rule.col_c)
+            if len({rule.col_a, rule.col_b, rule.col_c}) < 3:
+                raise UnsafeRecipeError("recover_algebraic requires 3 distinct columns")
+            sym = "*" if rule.relation == "multiply" else "+"
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="recover_algebraic",
+                    target_column=rule.col_c,
+                    alg_relation=rule.relation,
+                    alg_cols=(rule.col_a, rule.col_b, rule.col_c),
+                    alg_min_match_rate=float(rule.min_match_rate),
+                    display_sql=f"RECOVER({qa} {sym} {qb} == {qc})",
+                    live_columns_before=before_cols,
+                    live_columns_after=before_cols,
+                )
+            )
+
+        elif op == "recover_functional_dep":
+            qx = require_col(rule.determinant)
+            qy = require_col(rule.dependent)
+            if rule.determinant == rule.dependent:
+                raise UnsafeRecipeError("recover_functional_dep determinant and dependent must differ")
+            steps.append(
+                CompiledStep(
+                    step_index=idx,
+                    rule=rule,
+                    kind="recover_functional_dep",
+                    target_column=rule.dependent,
+                    fd_determinant=rule.determinant,
+                    fd_dependent=rule.dependent,
+                    fd_bidirectional=bool(rule.bidirectional_unique),
+                    fd_min_purity=float(rule.min_purity),
+                    display_sql=f"RECOVER_FD({qx} -> {qy}, bidir={rule.bidirectional_unique})",
                     live_columns_before=before_cols,
                     live_columns_after=before_cols,
                 )

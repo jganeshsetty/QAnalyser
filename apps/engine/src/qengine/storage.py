@@ -307,6 +307,140 @@ def build_storage_backend(settings: EngineSettings) -> StorageBackend:
     return LocalStorageBackend(Path(settings.local_storage_dir))
 
 
+def _detect_header_row_index(rows: list[list[str]]) -> int:
+    """Skip title banners and blank spacer rows to find the true table header row."""
+    if not rows:
+        return 0
+    probe = rows[:30]
+    counts = [sum(1 for c in r if c.strip() != "") for r in probe]
+    if not counts:
+        return 0
+    max_non_empty = max(counts)
+    if max_non_empty < 2:
+        return 0
+    for idx, cnt in enumerate(counts):
+        if cnt >= max(2, int(max_non_empty * 0.6)):
+            return idx
+    return 0
+
+
+def materialize_robust_tabular_csv(
+    src_path: Path,
+    file_format: SupportedFileFormat,
+    dest_dir: Path,
+) -> Path | None:
+    """Convert .xlsx or non-UTF8 / custom-delim / multi-header CSV into a clean UTF-8 CSV in dest_dir.
+
+    Returns None when the source CSV/TSV is already clean UTF-8 with a standard top header row,
+    so DuckDB streams it zero-copy.
+    """
+    import csv
+    import io
+
+    if file_format == "xlsx":
+        try:
+            import openpyxl  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise RuntimeError("Excel (.xlsx) support requires openpyxl to be installed.") from exc
+
+        wb = openpyxl.load_workbook(src_path, read_only=True, data_only=True)
+        try:
+            ws = wb.active
+            if ws is None:
+                raise ValueError(f"Workbook '{src_path.name}' has no active worksheet.")
+            all_rows: list[list[str]] = [
+                ["" if v is None else str(v) for v in row]
+                for row in ws.iter_rows(values_only=True)
+            ]
+        finally:
+            wb.close()
+
+        if not all_rows:
+            raise ValueError(f"Workbook '{src_path.name}' is empty.")
+        hidx = _detect_header_row_index(all_rows)
+        header = [
+            c.replace("\ufeff", "").replace("\u00a0", " ").strip() or f"col_{i + 1}"
+            for i, c in enumerate(all_rows[hidx])
+        ]
+        width = len(header)
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        out_path = dest_dir / f"{src_path.stem}_norm.csv"
+        with out_path.open("w", encoding="utf-8", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(header)
+            for row in all_rows[hidx + 1 :]:
+                if all(c.strip() == "" for c in row):
+                    continue
+                padded = (row + [""] * width)[:width]
+                writer.writerow(padded)
+        return out_path
+
+    if file_format not in ("csv", "tsv"):
+        return None
+
+    raw_bytes = src_path.read_bytes()
+    utf8_ok = True
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        utf8_ok = False
+        try:
+            text = raw_bytes.decode("cp1252")
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("latin-1", errors="replace")
+
+    lines = text.splitlines()
+    if not lines:
+        return None
+    sample_lines = lines[:25]
+    sample_text = "\n".join(sample_lines)
+    delim = "\t" if file_format == "tsv" else ","
+    alt_delim_detected = False
+    if file_format == "csv":
+        counts = {d: sample_text.count(d) for d in (",", ";", "\t", "|")}
+        # Check whether an alternate delimiter produces consistently more columns on header+data.
+        try:
+            sniffed = csv.Sniffer().sniff(sample_text, delimiters=",;\t|").delimiter
+        except csv.Error:
+            sniffed = max(counts, key=counts.get)  # type: ignore[arg-type]
+        if sniffed != ",":
+            probe_line = max(
+                sample_lines,
+                key=lambda ln: len(next(csv.reader([ln], delimiter=sniffed))),
+            )
+            comma_cols = len(next(csv.reader([probe_line], delimiter=",")))
+            alt_cols = len(next(csv.reader([probe_line], delimiter=sniffed)))
+            if alt_cols > comma_cols and counts[sniffed] >= max(2, len(sample_lines) // 2):
+                delim = sniffed
+                alt_delim_detected = True
+
+    first_rows = list(csv.reader(io.StringIO("\n".join(sample_lines)), delimiter=delim))
+    hidx = _detect_header_row_index(first_rows)
+
+    if utf8_ok and not alt_delim_detected and hidx == 0:
+        return None
+
+    all_rows = list(csv.reader(io.StringIO(text), delimiter=delim))
+    if not all_rows or hidx >= len(all_rows):
+        return None
+    header = [
+        c.replace("\ufeff", "").replace("\u00a0", " ").strip() or f"col_{i + 1}"
+        for i, c in enumerate(all_rows[hidx])
+    ]
+    width = len(header)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    out_path = dest_dir / f"{src_path.stem}_norm.csv"
+    with out_path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(header)
+        for row in all_rows[hidx + 1 :]:
+            if not row or all(c.strip() == "" for c in row):
+                continue
+            padded = (row + [""] * width)[:width]
+            writer.writerow(padded)
+    return out_path
+
+
 def build_reader_sql(uri: str, file_format: SupportedFileFormat, *, all_varchar: bool = True) -> str:
     """Return a DuckDB table function SQL expression for reading one source file."""
     lit = quote_sql_literal(uri)
@@ -334,6 +468,8 @@ def build_reader_sql(uri: str, file_format: SupportedFileFormat, *, all_varchar:
         return f"read_json_auto({lit}, format='newline_delimited', union_by_name=true)"
     if file_format == "json":
         return f"read_json_auto({lit}, union_by_name=true)"
+    if file_format == "xlsx":
+        raise ValueError("Excel (.xlsx) files must be normalized via materialize_robust_tabular_csv before DuckDB read.")
     raise ValueError(f"Unsupported file format: {file_format!r}")
 
 
