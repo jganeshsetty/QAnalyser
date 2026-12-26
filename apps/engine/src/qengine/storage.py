@@ -6,6 +6,8 @@ import os
 import re
 import shutil
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -49,6 +51,20 @@ def quote_ident_readonly(name: str) -> str:
     if "\x00" in name:
         raise ValueError("Null byte in column name")
     return '"' + name.replace('"', '""') + '"'
+
+
+@contextmanager
+def single_thread_copy(conn: duckdb.DuckDBPyConnection) -> Iterator[None]:
+    """Serialize DuckDB Parquet COPY writes to prevent multi-thread row-group buffer OOM."""
+    prev_row = conn.execute("SELECT current_setting('threads')").fetchone()
+    prev_threads = max(1, int(prev_row[0])) if prev_row and prev_row[0] is not None else 1
+    if prev_threads > 1:
+        conn.execute("SET threads = 1")
+    try:
+        yield
+    finally:
+        if prev_threads > 1:
+            conn.execute(f"SET threads = {prev_threads}")
 
 
 class StorageBackend(Protocol):

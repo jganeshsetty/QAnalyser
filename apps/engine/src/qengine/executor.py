@@ -47,6 +47,7 @@ from qengine.storage import (
     StorageBackend,
     quote_sql_literal,
     sanitize_object_key,
+    single_thread_copy,
 )
 
 SHARD_ROW_THRESHOLD = 2_000_000
@@ -760,19 +761,20 @@ def _execute_step(
         return True, None, prev_rows, prev_rows, 0, False
 
     if step.kind == "dedup_exact":
-        if not step.dedup_columns:
-            conn.execute(
-                f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT DISTINCT * FROM {prev_table}"
-            )
-        else:
-            part_sql = ", ".join(quote_ident(c) for c in step.dedup_columns)
-            conn.execute(
-                f"""
-                CREATE OR REPLACE TEMP TABLE {next_table} AS
-                SELECT * FROM {prev_table}
-                QUALIFY row_number() OVER (PARTITION BY {part_sql}) = 1
-                """
-            )
+        with single_thread_copy(conn):
+            if not step.dedup_columns:
+                conn.execute(
+                    f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT DISTINCT * FROM {prev_table}"
+                )
+            else:
+                part_sql = ", ".join(quote_ident(c) for c in step.dedup_columns)
+                conn.execute(
+                    f"""
+                    CREATE OR REPLACE TEMP TABLE {next_table} AS
+                    SELECT * FROM {prev_table}
+                    QUALIFY row_number() OVER (PARTITION BY {part_sql}) = 1
+                    """
+                )
         curr_rows = _table_count(conn, next_table)
         return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, True
 
@@ -782,13 +784,14 @@ def _execute_step(
         if step.order_by_column:
             direction = "ASC" if step.keep == "first" else "DESC"
             order_sql = f" ORDER BY {quote_ident(step.order_by_column)} {direction} NULLS LAST"
-        conn.execute(
-            f"""
-            CREATE OR REPLACE TEMP TABLE {next_table} AS
-            SELECT * FROM {prev_table}
-            QUALIFY row_number() OVER (PARTITION BY {part_sql}{order_sql}) = 1
-            """
-        )
+        with single_thread_copy(conn):
+            conn.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE {next_table} AS
+                SELECT * FROM {prev_table}
+                QUALIFY row_number() OVER (PARTITION BY {part_sql}{order_sql}) = 1
+                """
+            )
         curr_rows = _table_count(conn, next_table)
         return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, True
 
@@ -808,11 +811,12 @@ def _write_zstd_parquet(
     if row_count > SHARD_ROW_THRESHOLD:
         shard_dir = out_dir / "parts"
         shard_dir.mkdir(parents=True, exist_ok=True)
-        conn.execute(
-            f"COPY {table_name} TO {quote_sql_literal(shard_dir.as_posix())} "
-            f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
-            "FILE_SIZE_BYTES '256MB')"
-        )
+        with single_thread_copy(conn):
+            conn.execute(
+                f"COPY {table_name} TO {quote_sql_literal(shard_dir.as_posix())} "
+                f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
+                "ROW_GROUP_SIZE_BYTES '16MB', FILE_SIZE_BYTES '256MB')"
+            )
         paths = sorted(shard_dir.glob("*.parquet"))
         renamed: list[Path] = []
         for idx, p in enumerate(paths):
@@ -823,10 +827,12 @@ def _write_zstd_parquet(
         return renamed
 
     target = out_dir / "cleaned.parquet"
-    conn.execute(
-        f"COPY {table_name} TO {quote_sql_literal(target.as_posix())} "
-        f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)})"
-    )
+    with single_thread_copy(conn):
+        conn.execute(
+            f"COPY {table_name} TO {quote_sql_literal(target.as_posix())} "
+            f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
+            "ROW_GROUP_SIZE_BYTES '16MB')"
+        )
     return [target]
 
 
@@ -1042,12 +1048,13 @@ def _fuse_nonblocking_block(
     if spill_dir is not None:
         spill_dir.mkdir(parents=True, exist_ok=True)
         spill_pq = spill_dir / f"{next_table}.parquet"
-        conn.execute(
-            f"COPY (WITH {', '.join(ctes)} SELECT * FROM {src}) "
-            f"TO {quote_sql_literal(spill_pq.as_posix())} "
-            "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000)",
-            params,
-        )
+        with single_thread_copy(conn):
+            conn.execute(
+                f"COPY (WITH {', '.join(ctes)} SELECT * FROM {src}) "
+                f"TO {quote_sql_literal(spill_pq.as_posix())} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')",
+                params,
+            )
         conn.execute(
             f"CREATE OR REPLACE TEMP VIEW {next_table} AS SELECT * FROM read_parquet({quote_sql_literal(spill_pq.as_posix())})"
         )
@@ -1136,9 +1143,27 @@ def _verify_quality_gates(
     exact_dedup_applied = any(s.kind == "dedup_exact" and ok and not s.dedup_columns for s, ok in applied_steps)
     key_dedup_steps = [s for s, ok in applied_steps if s.kind == "dedup_keys" and ok]
     if exact_dedup_applied:
-        dup_row = conn.execute(
-            f"SELECT COUNT(*)::BIGINT - (SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT * FROM {final_table})) FROM {final_table}"
-        ).fetchone()
+        if rows_output > 200_000 and live_cols:
+            # Avoid OOM on wide multi-hundred-thousand-row tables by hashing full rows (128-bit split hash).
+            ordered_cols = sorted(live_cols)
+            mid = max(1, len(ordered_cols) // 2)
+            h1_cols = ", ".join(quote_ident(c) for c in ordered_cols[:mid])
+            h2_cols = ", ".join(quote_ident(c) for c in ordered_cols[mid:] or ordered_cols[:1])
+            with single_thread_copy(conn):
+                dup_row = conn.execute(
+                    f"""
+                    SELECT COUNT(*)::BIGINT - (
+                        SELECT COUNT(*)::BIGINT FROM (
+                            SELECT DISTINCT hash({h1_cols}) AS __h1, hash({h2_cols}) AS __h2
+                            FROM {final_table}
+                        )
+                    ) FROM {final_table}
+                    """
+                ).fetchone()
+        else:
+            dup_row = conn.execute(
+                f"SELECT COUNT(*)::BIGINT - (SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT * FROM {final_table})) FROM {final_table}"
+            ).fetchone()
         remaining_dups = int(dup_row[0] or 0) if dup_row else 0
         gates.append(
             QualityGateResult(

@@ -43,6 +43,7 @@ from qengine.storage import (
     materialize_robust_tabular_csv,
     quote_ident_readonly,
     quote_sql_literal,
+    single_thread_copy,
 )
 
 # Currency symbols ($ € £ ₹), commas, trailing %, and accounting negatives (123.45).
@@ -1374,17 +1375,19 @@ def build_unified_raw_view(
             staged_pq = norm_dir / f"staged_{idx}.parquet"
             s3_reader = build_reader_sql(uri, effective_format, all_varchar=True)
             try:
-                conn.execute(
-                    f"COPY (SELECT * FROM {s3_reader}) TO {quote_sql_literal(staged_pq.as_posix())} "
-                    "(FORMAT PARQUET, COMPRESSION ZSTD)"
-                )
+                with single_thread_copy(conn):
+                    conn.execute(
+                        f"COPY (SELECT * FROM {s3_reader}) TO {quote_sql_literal(staged_pq.as_posix())} "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')"
+                    )
             except duckdb.Error as stage_err:
                 if "parallel=false" in str(stage_err).lower() or "quoted new lines" in str(stage_err).lower():
                     s3_np = s3_reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
-                    conn.execute(
-                        f"COPY (SELECT * FROM {s3_np}) TO {quote_sql_literal(staged_pq.as_posix())} "
-                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
-                    )
+                    with single_thread_copy(conn):
+                        conn.execute(
+                            f"COPY (SELECT * FROM {s3_np}) TO {quote_sql_literal(staged_pq.as_posix())} "
+                            "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')"
+                        )
                 else:
                     raise
             uri = staged_pq.as_posix()
