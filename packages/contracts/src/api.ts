@@ -70,6 +70,21 @@ export const SignPartsResponseSchema = z.object({
 });
 export type SignPartsResponse = z.infer<typeof SignPartsResponseSchema>;
 
+export const UploadedPartInfoSchema = z.object({
+  partNumber: z.number().int().min(1).max(10_000),
+  etag: z.string().min(1).max(256),
+  sizeBytes: z.number().int().nonnegative(),
+});
+export type UploadedPartInfo = z.infer<typeof UploadedPartInfoSchema>;
+
+export const ListPartsResponseSchema = z.object({
+  fileId: z.string().min(1),
+  uploadId: z.string().min(1).nullable(),
+  partSizeBytes: z.number().int().positive(),
+  parts: z.array(UploadedPartInfoSchema),
+});
+export type ListPartsResponse = z.infer<typeof ListPartsResponseSchema>;
+
 export const CompleteFileUploadRequestSchema = z.object({
   fileId: z.string().min(1),
   parts: z

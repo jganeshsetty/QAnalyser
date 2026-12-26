@@ -12,13 +12,66 @@ import {
   completeFileUpload,
   initFileUpload,
   isLocalDevJobUrl,
+  listUploadedParts,
   signParts,
 } from "./api";
 
 export const SIGN_PARTS_BATCH_SIZE = 16;
 export const MAX_CONCURRENT_FILES = 2;
-export const MAX_CONCURRENT_PARTS_PER_FILE = 3;
+export const MAX_CONCURRENT_PARTS_PER_FILE = 6;
 export const MAX_PART_RETRIES = 3;
+const RESUME_STORAGE_PREFIX = "qanalysis.upload.v1:";
+
+interface PersistedUploadSession {
+  jobId: string;
+  fileId: string;
+  uploadId: string;
+  partSize: number;
+}
+
+function resumeStorageKey(jobId: string, fileId: string): string {
+  return `${RESUME_STORAGE_PREFIX}${jobId}:${fileId}`;
+}
+
+function saveUploadSession(session: PersistedUploadSession): void {
+  try {
+    window.localStorage.setItem(
+      resumeStorageKey(session.jobId, session.fileId),
+      JSON.stringify(session),
+    );
+  } catch {
+    // Ignore storage quota/disabled errors.
+  }
+}
+
+function loadUploadSession(jobId: string, fileId: string): PersistedUploadSession | null {
+  try {
+    const raw = window.localStorage.getItem(resumeStorageKey(jobId, fileId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedUploadSession>;
+    if (
+      parsed.jobId === jobId &&
+      parsed.fileId === fileId &&
+      typeof parsed.uploadId === "string" &&
+      parsed.uploadId.length > 0 &&
+      typeof parsed.partSize === "number" &&
+      parsed.partSize > 0
+    ) {
+      return parsed as PersistedUploadSession;
+    }
+  } catch {
+    // Ignore corrupt entries.
+  }
+  return null;
+}
+
+function clearUploadSession(jobId: string, fileId: string): void {
+  try {
+    window.localStorage.removeItem(resumeStorageKey(jobId, fileId));
+  } catch {
+    // Ignore errors.
+  }
+}
 
 const IGNORED_FILENAMES = new Set([
   ".ds_store",
@@ -696,6 +749,7 @@ export class MultipartUploadManager {
       return;
     }
     state.controller?.abort();
+    clearUploadSession(this.jobId, fileId);
     state.item.status = "cancelled";
     state.item.bytesPerSecond = 0;
     state.item.errorMessage = "Cancelled by user";
@@ -790,6 +844,41 @@ export class MultipartUploadManager {
       state.manifest.totalParts = init.totalParts;
       state.item.partSizeBytes = init.partSizeBytes;
       state.item.totalParts = init.totalParts;
+
+      // Persist {jobId, fileId, uploadId, partSize} and recover completed S3 parts on resume.
+      if (init.uploadMode === "multipart" && init.uploadId) {
+        const persisted = loadUploadSession(this.jobId, state.item.fileId);
+        saveUploadSession({
+          jobId: this.jobId,
+          fileId: state.item.fileId,
+          uploadId: init.uploadId,
+          partSize: init.partSizeBytes,
+        });
+        if (
+          state.completedEtags.size === 0 &&
+          persisted &&
+          persisted.uploadId === init.uploadId &&
+          persisted.partSize === init.partSizeBytes
+        ) {
+          try {
+            const existing = await listUploadedParts(
+              this.jobId,
+              this.jobToken,
+              state.item.fileId,
+              signal,
+            );
+            if (existing.uploadId === init.uploadId && existing.partSizeBytes === init.partSizeBytes) {
+              for (const p of existing.parts) {
+                state.completedEtags.set(p.partNumber, normalizeEtag(p.etag));
+                state.partProgress.set(p.partNumber, p.sizeBytes);
+              }
+              this.recomputeFileProgress(state);
+            }
+          } catch {
+            // Fall back cleanly to uploading missing parts from local state.
+          }
+        }
+      }
 
       state.item.status = "uploading";
       this.emit(true);
@@ -924,6 +1013,7 @@ export class MultipartUploadManager {
       );
 
       state.manifest = completeRes.file;
+      clearUploadSession(this.jobId, state.item.fileId);
       state.item.status = "completed";
       state.item.uploadedBytes = state.item.sizeBytes;
       state.item.completedParts = state.item.totalParts;

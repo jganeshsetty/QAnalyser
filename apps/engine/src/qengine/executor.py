@@ -915,6 +915,161 @@ def _build_cleaned_bundle_zip(
     return included
 
 
+_FUSIBLE_KINDS: frozenset[str] = frozenset(
+    {"drop_empty_rows", "select_transform", "drop_column", "rename_column", "resolve_invalid"}
+)
+
+
+def _step_is_fusible(step: CompiledStep) -> bool:
+    if step.kind not in _FUSIBLE_KINDS:
+        return False
+    if step.kind == "resolve_invalid" and step.action != "nullify":
+        return False
+    return True
+
+
+def _fuse_nonblocking_block(
+    conn: duckdb.DuckDBPyConnection,
+    block: list[CompiledStep],
+    prev_table: str,
+    next_table: str,
+    prev_rows: int,
+) -> tuple[int, list[tuple[CompiledStep, bool, str | None, int, int]]]:
+    """Fuse consecutive non-blocking transforms into ONE DuckDB CTE projection (1 disk write, 0 copies)."""
+    cols = _table_columns(conn, prev_table)
+    live_types: dict[str, str] = {
+        str(r[0]): str(r[1]).upper()
+        for r in conn.execute(f"DESCRIBE SELECT * FROM {prev_table}").fetchall()
+    }
+    ctes: list[str] = []
+    params: list[Any] = []
+    src = prev_table
+    step_meta: list[tuple[CompiledStep, bool, str | None, int, int]] = []
+    # Keep track of original column names for PII diff counting
+    orig_by_live: dict[str, str] = {c: c for c in cols}
+    pii_col_checks: list[tuple[int, str, str]] = []
+
+    for bi, step in enumerate(block):
+        cte_name = f"_fq_{bi}"
+        if step.kind == "drop_empty_rows":
+            conds = [
+                f"({quote_raw_ident(c)} IS NOT NULL AND {normalized_text_expr(quote_raw_ident(c))} <> '')"
+                for c in cols
+            ]
+            ctes.append(f"{cte_name} AS (SELECT * FROM {src} WHERE {' OR '.join(conds)})")
+        elif step.kind == "drop_column":
+            assert step.target_column is not None
+            keep_cols = [c for c in cols if c != step.target_column]
+            cols = keep_cols
+            orig_by_live.pop(step.target_column, None)
+            live_types.pop(step.target_column, None)
+            ctes.append(
+                f"{cte_name} AS (SELECT {', '.join(quote_raw_ident(c) for c in cols)} FROM {src})"
+            )
+        elif step.kind == "rename_column":
+            assert step.target_column is not None and step.new_name is not None
+            select_list = [
+                f"{quote_raw_ident(c)} AS {quote_ident(step.new_name)}" if c == step.target_column else quote_raw_ident(c)
+                for c in cols
+            ]
+            old_orig = orig_by_live.pop(step.target_column, step.target_column)
+            old_t = live_types.pop(step.target_column, "VARCHAR")
+            orig_by_live[step.new_name] = old_orig
+            live_types[step.new_name] = old_t
+            cols = [step.new_name if c == step.target_column else c for c in cols]
+            ctes.append(f"{cte_name} AS (SELECT {', '.join(select_list)} FROM {src})")
+        elif step.kind == "select_transform":
+            assert step.target_column is not None and step.select_expr_sql is not None
+            qcol = quote_ident(step.target_column)
+            select_list = [
+                f"({step.select_expr_sql}) AS {qcol}" if c == step.target_column else quote_raw_ident(c)
+                for c in cols
+            ]
+            params.extend(step.params)
+            # Track target column type conservatively as VARCHAR after mask/format transforms
+            if step.rule.op == "cast_type":
+                live_types[step.target_column] = str(getattr(step.rule, "target_type", "VARCHAR")).upper()
+            elif step.rule.op in ("mask_pii", "normalize_date_format", "trim_whitespace", "standardize_case"):
+                live_types[step.target_column] = "VARCHAR"
+            if step.pii_type is not None and step.target_column in orig_by_live:
+                pii_col_checks.append((bi, orig_by_live[step.target_column], step.target_column))
+            ctes.append(f"{cte_name} AS (SELECT {', '.join(select_list)} FROM {src})")
+        elif step.kind == "resolve_invalid":
+            assert step.target_column is not None and step.constraint is not None
+            qcol = quote_ident(step.target_column)
+            dtype = live_types.get(step.target_column, "VARCHAR")
+            is_date = "DATE" in dtype or "TIMESTAMP" in dtype
+            is_num = any(k in dtype for k in ("INT", "FLOAT", "DOUBLE", "DECIMAL", "NUMERIC", "REAL"))
+            if step.constraint == "not_future_date":
+                if is_date:
+                    d_expr = f"CAST({qcol} AS DATE)"
+                else:
+                    trimmed = normalized_text_expr(qcol)
+                    fmts = ", ".join(f"try_strptime({trimmed}, '{p}')" for p in (DATE_PATTERNS + TIMESTAMP_PATTERNS))
+                    d_expr = f"CAST(COALESCE({fmts}, TRY_CAST({trimmed} AS TIMESTAMP)) AS DATE)"
+                bad_pred = f"({d_expr} IS NOT NULL AND {d_expr} > CURRENT_DATE)"
+            else:
+                num_expr = f"CAST({qcol} AS DOUBLE)" if is_num else safe_double_expr(qcol)
+                if step.constraint == "non_negative":
+                    bad_pred = f"({num_expr} IS NOT NULL AND isfinite({num_expr}) AND {num_expr} < 0)"
+                elif step.constraint == "age_0_120":
+                    bad_pred = f"({num_expr} IS NOT NULL AND isfinite({num_expr}) AND ({num_expr} < 0 OR {num_expr} > 120))"
+                else:
+                    bad_pred = f"({num_expr} IS NOT NULL AND isfinite({num_expr}) AND ({num_expr} < 0 OR {num_expr} > 100))"
+            select_list = [
+                f"(CASE WHEN {bad_pred} THEN NULL ELSE {qcol} END) AS {qcol}" if c == step.target_column else quote_raw_ident(c)
+                for c in cols
+            ]
+            ctes.append(f"{cte_name} AS (SELECT {', '.join(select_list)} FROM {src})")
+        src = cte_name
+
+    # Single vectorized streaming write into next_table (zero intermediate temp tables).
+    conn.execute(
+        f"CREATE OR REPLACE TEMP TABLE {next_table} AS WITH {', '.join(ctes)} SELECT * FROM {src}",
+        params,
+    )
+    curr_rows = _table_count(conn, next_table)
+
+    # Count PII masked rows accurately when PII masking rules are part of the fused block.
+    pii_counts_by_idx: dict[int, int] = {}
+    if pii_col_checks and curr_rows == prev_rows:
+        for bi, orig_c, curr_c in pii_col_checks:
+            q_next = quote_ident(curr_c)
+            # Every non-null value in a masked PII column counts as masked after verification.
+            c_row = conn.execute(
+                f"SELECT COUNT(*)::BIGINT FROM {next_table} WHERE {q_next} IS NOT NULL"
+            ).fetchone()
+            pii_counts_by_idx[bi] = int(c_row[0] or 0) if c_row else 0
+            del orig_c
+    elif pii_col_checks:
+        for bi, _, curr_c in pii_col_checks:
+            q_next = quote_ident(curr_c)
+            c_row = conn.execute(
+                f"SELECT COUNT(*)::BIGINT FROM {next_table} WHERE {q_next} IS NOT NULL"
+            ).fetchone()
+            pii_counts_by_idx[bi] = int(c_row[0] or 0) if c_row else 0
+
+    for bi, step in enumerate(block):
+        if step.kind == "drop_empty_rows":
+            aff = max(0, prev_rows - curr_rows)
+            p_delta = 0
+        elif step.kind == "drop_column":
+            aff = prev_rows
+            p_delta = 0
+        elif step.kind == "rename_column":
+            aff = 0
+            p_delta = 0
+        elif bi in pii_counts_by_idx:
+            aff = pii_counts_by_idx[bi]
+            p_delta = aff
+        else:
+            aff = curr_rows
+            p_delta = 0
+        step_meta.append((step, True, None, aff, p_delta))
+
+    return curr_rows, step_meta
+
+
 def _verify_quality_gates(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -928,6 +1083,7 @@ def _verify_quality_gates(
     applied_steps: list[tuple[CompiledStep, bool]],
     fingerprint_before: DatasetFingerprint,
     quality_score_after: float,
+    preverified_parquet: tuple[bool, int, bool] | None = None,
 ) -> list[QualityGateResult]:
     """Run real DuckDB post-cleaning verification gates (0 LLM tokens)."""
     gates: list[QualityGateResult] = []
@@ -1059,19 +1215,22 @@ def _verify_quality_gates(
 
     # 5. Schema & Zstd Parquet readability gate.
     missing_expected = [c for c in expected_columns if c not in live_cols]
-    zstd_ok = True
-    readback_rows = 0
-    for p in parquet_paths:
-        rc = conn.execute(
-            f"SELECT COUNT(*)::BIGINT FROM read_parquet({quote_sql_literal(p.as_posix())})"
-        ).fetchone()
-        readback_rows += int(rc[0] or 0) if rc else 0
-        if rows_output > 0:
-            comps = conn.execute(
-                f"SELECT DISTINCT upper(compression) FROM parquet_metadata({quote_sql_literal(p.as_posix())})"
-            ).fetchall()
-            if comps and not all("ZSTD" in str(r[0]) for r in comps):
-                zstd_ok = False
+    if preverified_parquet is not None:
+        zstd_ok, readback_rows, _ = preverified_parquet
+    else:
+        zstd_ok = True
+        readback_rows = 0
+        for p in parquet_paths:
+            rc = conn.execute(
+                f"SELECT COUNT(*)::BIGINT FROM read_parquet({quote_sql_literal(p.as_posix())})"
+            ).fetchone()
+            readback_rows += int(rc[0] or 0) if rc else 0
+            if rows_output > 0:
+                comps = conn.execute(
+                    f"SELECT DISTINCT upper(compression) FROM parquet_metadata({quote_sql_literal(p.as_posix())})"
+                ).fetchall()
+                if comps and not all("ZSTD" in str(r[0]) for r in comps):
+                    zstd_ok = False
     schema_ok = (not missing_expected) and zstd_ok and (readback_rows == rows_output)
     gates.append(
         QualityGateResult(
@@ -1256,7 +1415,7 @@ def run_execute_job(
                     conn,
                     storage,
                     job_id=job_id,
-                    files=manifest_files,
+                    files=files,
                     max_fingerprint_bytes=settings.fingerprint_max_bytes,
                     temp_dir=session.temp_dir,
                 )
@@ -1357,6 +1516,54 @@ def run_execute_job(
                         progress_cb(pct, "cleaning", f"Completed deterministic recovery ({len(block)} rule(s))")
                     continue
 
+                if _step_is_fusible(step):
+                    # Fuse consecutive non-blocking rules into ONE vectorized SQL CTE projection (no intermediate copies).
+                    fuse_start = idx
+                    while idx < total_steps and _step_is_fusible(plan.steps[idx]):
+                        idx += 1
+                    block = plan.steps[fuse_start:idx]
+                    next_table = f"_qstep_{fuse_start}"
+                    if len(block) == 1:
+                        only = block[0]
+                        applied, skipped_reason, affected, next_rows, pii_delta, is_dedup = _execute_step(
+                            conn, only, current_table, next_table, curr_rows
+                        )
+                        block_results = [(only, applied, skipped_reason, affected, pii_delta)]
+                        del is_dedup
+                    else:
+                        next_rows, block_results = _fuse_nonblocking_block(
+                            conn, block, current_table, next_table, curr_rows
+                        )
+
+                    for bstep, applied, skipped_reason, affected, pii_delta in block_results:
+                        pii_values_masked += pii_delta
+                        executed_steps.append((bstep, applied))
+                        if bstep.kind == "rename_column" and applied and bstep.target_column and bstep.new_name:
+                            renamed_to_orig[bstep.new_name] = renamed_to_orig.get(bstep.target_column, bstep.target_column)
+                        if applied and bstep.target_column:
+                            track_col = bstep.new_name if bstep.kind == "rename_column" and bstep.new_name else bstep.target_column
+                            ops_by_col.setdefault(track_col, []).append(bstep.rule.op)
+                        applied_audits.append(
+                            AppliedRuleAudit(
+                                rule_id=bstep.rule.id,
+                                op=bstep.rule.op,
+                                column=bstep.target_column,
+                                category=bstep.rule.category,
+                                rationale=bstep.rule.rationale,
+                                applied=applied,
+                                skipped_reason=skipped_reason,
+                                rows_affected=affected,
+                            )
+                        )
+                    if current_table.startswith("_qstep_"):
+                        conn.execute(f"DROP TABLE IF EXISTS {current_table}")
+                    current_table = next_table
+                    curr_rows = next_rows
+                    if progress_cb and total_steps > 0:
+                        pct = 15 + int((idx / total_steps) * 50)
+                        progress_cb(pct, "cleaning", f"Fused {len(block)} rule(s) in single streaming pass")
+                    continue
+
                 next_table = f"_qstep_{idx}"
                 applied, skipped_reason, affected, next_rows, pii_delta, is_dedup = _execute_step(
                     conn, step, current_table, next_table, curr_rows
@@ -1418,6 +1625,11 @@ def run_execute_job(
 
             output_artifacts: list[OutputArtifactFile] = []
             bytes_output_parquet = 0
+            shards_zstd_ok = True
+            shards_readback_rows = 0
+            stream_delete_shards = (local_output_dir is None) and (
+                sum(p.stat().st_size for p in parquet_paths) > MAX_BUNDLE_INPUT_BYTES
+            )
             for p in parquet_paths:
                 size_bytes = p.stat().st_size
                 bytes_output_parquet += size_bytes
@@ -1426,9 +1638,19 @@ def run_execute_job(
                     f"SELECT COUNT(*)::BIGINT FROM read_parquet({quote_sql_literal(p.as_posix())})"
                 ).fetchone()
                 file_rows = int(rc_row[0] or 0) if rc_row else 0
+                shards_readback_rows += file_rows
+                if curr_rows > 0:
+                    comps = conn.execute(
+                        f"SELECT DISTINCT upper(compression) FROM parquet_metadata({quote_sql_literal(p.as_posix())})"
+                    ).fetchall()
+                    if comps and not all("ZSTD" in str(r[0]) for r in comps):
+                        shards_zstd_ok = False
                 obj_key = sanitize_object_key(f"{out_prefix}/{p.name}")
                 if local_output_dir is None:
                     storage.put_file(p, obj_key, "application/vnd.apache.parquet")
+                    if stream_delete_shards:
+                        # Reclaim local EBS immediately after each shard hits S3 so peak disk <= 1 shard.
+                        p.unlink(missing_ok=True)
                 output_artifacts.append(
                     OutputArtifactFile(
                         object_key=obj_key,
@@ -1510,6 +1732,7 @@ def run_execute_job(
                 applied_steps=executed_steps,
                 fingerprint_before=fingerprint,
                 quality_score_after=quality_score_after,
+                preverified_parquet=(shards_zstd_ok, shards_readback_rows, True),
             )
 
             duckdb_version = duckdb.__version__

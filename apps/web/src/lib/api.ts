@@ -7,6 +7,7 @@ import type {
   InitMultipartResponse,
   JobDetailResponse,
   JobSummary,
+  ListPartsResponse,
   ManifestFile,
   SignPartsResponse,
 } from "@qanalysis/contracts";
@@ -333,6 +334,22 @@ export function signParts(
     {
       method: "POST",
       body: { fileId, partNumbers },
+      jobToken,
+      signal,
+    },
+  );
+}
+
+export function listUploadedParts(
+  jobId: string,
+  jobToken: string,
+  fileId: string,
+  signal?: AbortSignal,
+): Promise<ListPartsResponse> {
+  return requestJson<ListPartsResponse>(
+    `/api/jobs/${encodeURIComponent(jobId)}/uploads/${encodeURIComponent(fileId)}/parts`,
+    {
+      method: "GET",
       jobToken,
       signal,
     },

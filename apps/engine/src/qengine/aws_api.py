@@ -57,8 +57,10 @@ from qengine.storage import (
 logger = logging.getLogger("qengine.aws_api")
 
 UPLOAD_URL_TTL_SECONDS = 3600
-DOWNLOAD_URL_TTL_SECONDS = 900
+DOWNLOAD_URL_TTL_SECONDS = 3600
 DEFAULT_PART_SIZE_BYTES = 8 * 1024 * 1024
+LARGE_PART_SIZE_BYTES = 64 * 1024 * 1024
+XLARGE_PART_SIZE_BYTES = 128 * 1024 * 1024
 SINGLE_UPLOAD_THRESHOLD_BYTES = 5 * 1024 * 1024
 MAX_PARTS = 9500
 MAX_BATCH_BYTES = 500 * 1024 * 1024 * 1024
@@ -113,6 +115,10 @@ def _compute_part_plan(size_bytes: int) -> tuple[int, int]:
     if size_bytes <= 0:
         return DEFAULT_PART_SIZE_BYTES, 1
     part_size = DEFAULT_PART_SIZE_BYTES
+    if size_bytes >= 10 * 1024 * 1024 * 1024:
+        part_size = XLARGE_PART_SIZE_BYTES
+    elif size_bytes >= 1024 * 1024 * 1024:
+        part_size = LARGE_PART_SIZE_BYTES
     while math.ceil(size_bytes / part_size) > MAX_PARTS:
         part_size *= 2
     return part_size, max(1, math.ceil(size_bytes / part_size))
@@ -437,6 +443,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             status = "verifying" if stage == "verifying" else "cleaning"
             store.update_job_progress(job_id, status=status, stage_progress=pct)
             store.append_event(job_id, stage, "info", msg)
+            store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
 
         try:
             res = run_execute_job(
@@ -490,9 +497,13 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         file_rows = store.list_job_files(job_id)
         manifest_files = _manifest_files_from_rows(file_rows)
 
+        def _touch_expiry() -> None:
+            store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
+
         def on_progress(pct: int, stage: str, msg: str) -> None:
             store.update_job_progress(job_id, status="profiling", stage_progress=pct)
             store.append_event(job_id, stage, "info", msg)
+            _touch_expiry()
 
         try:
             with DuckDBSession(cfg, storage, job_id=f"{job_id}_prof") as session:
@@ -639,6 +650,22 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 }
             )
 
+        # Pre-flight spill disk admission control (1.5x CSV/TSV/JSON, 2.5x Parquet).
+        free_bytes = int(get_spill_disk_status(cfg.duckdb_temp_dir).get("freeBytes", 0))
+        if free_bytes > 0 and total_bytes > 0:
+            required_bytes = sum(
+                int(p["sizeBytes"] * (2.5 if p["fileFormat"] == "parquet" else 1.5))
+                for p in prepared
+            )
+            if required_bytes > free_bytes:
+                raise _error(
+                    507,
+                    "INSUFFICIENT_SPILL_DISK",
+                    f"Job requires ~{required_bytes / (1024 ** 3):.1f} GiB scratch space, "
+                    f"but node only has {free_bytes / (1024 ** 3):.1f} GiB free. "
+                    "Use a larger compute node or split the dataset.",
+                )
+
         job_token = secrets.token_urlsafe(32)
         now_dt = _utc_now()
         store.create_job_with_files(
@@ -740,6 +767,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             }
 
         assert isinstance(storage, S3StorageBackend)
+        store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
         if f_row["upload_mode"] == "single":
             url = storage.presign_single_put(
                 f_row["object_key"], f_row["content_type"], UPLOAD_URL_TTL_SECONDS
@@ -756,8 +784,12 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 "expiresInSeconds": UPLOAD_URL_TTL_SECONDS,
             }
 
-        upload_id = storage.create_multipart_upload(f_row["object_key"], f_row["content_type"])
-        store.mark_file_uploading(job_id, f_row["id"], upload_id)
+        # Reuse active uploadId across browser refreshes so uploaded S3 parts resume seamlessly.
+        upload_id = str(f_row["upload_id"]) if f_row["upload_id"] else storage.create_multipart_upload(
+            f_row["object_key"], f_row["content_type"]
+        )
+        if not f_row["upload_id"]:
+            store.mark_file_uploading(job_id, f_row["id"], upload_id)
         return {
             "fileId": f_row["id"],
             "objectKey": f_row["object_key"],
@@ -767,6 +799,51 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             "totalParts": int(f_row["total_parts"]),
             "directPutUrl": None,
             "expiresInSeconds": UPLOAD_URL_TTL_SECONDS,
+        }
+
+    @app.get("/api/jobs/{job_id}/uploads/{file_id}/parts")
+    async def list_uploaded_parts(job_id: str, file_id: str, request: Request) -> dict[str, Any]:
+        _authorize(request, job_id)
+        f_row = store.get_job_file(job_id, file_id)
+        if not f_row:
+            raise _error(404, "FILE_NOT_FOUND", "File not found in job manifest")
+        if cfg.storage_mode == "local":
+            assert isinstance(storage, LocalStorageBackend)
+            parts_dir = storage.resolve_path(f"raw/{job_id}/.parts/{f_row['id']}")
+            parts: list[dict[str, Any]] = []
+            if parts_dir.is_dir():
+                for pf in sorted(parts_dir.iterdir(), key=lambda x: int(x.name) if x.name.isdigit() else 0):
+                    if pf.is_file() and pf.name.isdigit():
+                        raw_part = pf.read_bytes()
+                        parts.append(
+                            {
+                                "partNumber": int(pf.name),
+                                "etag": hashlib.md5(raw_part).hexdigest(),
+                                "sizeBytes": len(raw_part),
+                            }
+                        )
+            return {
+                "fileId": f_row["id"],
+                "uploadId": f_row["upload_id"],
+                "partSizeBytes": int(f_row["part_size_bytes"]),
+                "parts": parts,
+            }
+        assert isinstance(storage, S3StorageBackend)
+        if f_row["upload_mode"] != "multipart" or not f_row["upload_id"]:
+            return {
+                "fileId": f_row["id"],
+                "uploadId": None,
+                "partSizeBytes": int(f_row["part_size_bytes"]),
+                "parts": [],
+            }
+        parts = await asyncio.to_thread(
+            storage.list_uploaded_parts, str(f_row["object_key"]), str(f_row["upload_id"])
+        )
+        return {
+            "fileId": f_row["id"],
+            "uploadId": f_row["upload_id"],
+            "partSizeBytes": int(f_row["part_size_bytes"]),
+            "parts": parts,
         }
 
     @app.post("/api/jobs/{job_id}/uploads/sign-parts")
@@ -803,6 +880,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         assert isinstance(storage, S3StorageBackend)
         if f_row["upload_mode"] != "multipart" or not f_row["upload_id"]:
             raise _error(409, "MULTIPART_NOT_INITIALIZED", "Multipart upload not initialized")
+        store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
         return {
             "fileId": f_row["id"],
             "parts": [
@@ -891,7 +969,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         else:
             assert isinstance(storage, S3StorageBackend)
             if f_row["upload_mode"] == "single":
-                head = storage.head_object(f_row["object_key"])
+                head = await asyncio.to_thread(storage.head_object, f_row["object_key"])
                 if not head:
                     raise _error(400, "OBJECT_NOT_FOUND", "Uploaded object not found in S3")
                 actual_size = int(head["size"])
@@ -901,7 +979,9 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                     raise _error(409, "MULTIPART_NOT_INITIALIZED", "No active multipart upload ID")
                 if not body.parts:
                     raise _error(400, "MISSING_PARTS", "At least one part required")
-                res = storage.complete_multipart_upload(
+                # Non-blocking thread offload prevents freezing FastAPI/healthchecks on 50 GB S3 assembly.
+                res = await asyncio.to_thread(
+                    storage.complete_multipart_upload,
                     f_row["object_key"],
                     f_row["upload_id"],
                     [(p.partNumber, p.etag) for p in body.parts],

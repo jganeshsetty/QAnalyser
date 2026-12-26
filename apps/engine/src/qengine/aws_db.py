@@ -639,11 +639,26 @@ class SqliteJobStore:
             return self._conn.execute(
                 """
                 SELECT * FROM jobs
-                WHERE expires_at <= ? AND status != 'expired'
+                WHERE expires_at <= ?
+                  AND status NOT IN ('expired', 'uploading', 'profiling', 'planning', 'cleaning', 'verifying')
                 ORDER BY expires_at ASC LIMIT ?
                 """,
                 (now_iso, int(limit)),
             ).fetchall()
+
+    def extend_job_expiry(self, job_id: str, new_expires_at: str) -> None:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE jobs
+                SET expires_at = CASE WHEN expires_at < ? THEN ? ELSE expires_at END,
+                    updated_at = ?
+                WHERE id = ? AND status NOT IN ('cancelled', 'expired')
+                """,
+                (new_expires_at, new_expires_at, now, job_id),
+            )
+            self._conn.commit()
 
     def mark_job_expired(self, job_id: str) -> None:
         now = utc_now_iso()

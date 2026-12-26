@@ -19,7 +19,7 @@
 		health_timeout 5s
 		transport http {
 			dial_timeout 10s
-			response_header_timeout 60s
+			response_header_timeout 300s
 		}
 	}
 }

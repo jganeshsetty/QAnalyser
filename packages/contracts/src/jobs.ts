@@ -143,6 +143,8 @@ export function detectFileFormat(fileName: string): SupportedFileFormat | null {
 /** R2 limits: min part size 5 MiB (except last), max 5 GiB, max 10,000 parts. */
 export const R2_MIN_PART_SIZE = 5 * 1024 * 1024;
 export const R2_DEFAULT_PART_SIZE = 8 * 1024 * 1024;
+export const R2_LARGE_PART_SIZE = 64 * 1024 * 1024;
+export const R2_XLARGE_PART_SIZE = 128 * 1024 * 1024;
 export const R2_MAX_PARTS = 9_500;
 export const R2_SINGLE_UPLOAD_THRESHOLD = 5 * 1024 * 1024;
 
@@ -154,10 +156,14 @@ export function computeAdaptivePartSize(fileSizeBytes: number): {
     return { partSizeBytes: R2_DEFAULT_PART_SIZE, totalParts: 1 };
   }
   let partSize = R2_DEFAULT_PART_SIZE;
+  if (fileSizeBytes >= 10 * 1024 * 1024 * 1024) {
+    partSize = R2_XLARGE_PART_SIZE;
+  } else if (fileSizeBytes >= 1024 * 1024 * 1024) {
+    partSize = R2_LARGE_PART_SIZE;
+  }
   while (Math.ceil(fileSizeBytes / partSize) > R2_MAX_PARTS) {
     partSize *= 2;
   }
-  // Keep parts <= 64 MiB unless files exceed ~600 GiB (far above 30 GB target).
   const totalParts = Math.max(1, Math.ceil(fileSizeBytes / partSize));
   return { partSizeBytes: partSize, totalParts };
 }

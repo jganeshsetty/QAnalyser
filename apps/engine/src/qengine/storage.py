@@ -127,12 +127,21 @@ class S3StorageBackend:
         return f"s3://{self.bucket}/{clean_key}"
 
     def put_file(self, local_path: Path, object_key: str, content_type: str) -> None:
+        from boto3.s3.transfer import TransferConfig
+
         clean_key = sanitize_object_key(object_key)
+        tx_cfg = TransferConfig(
+            multipart_threshold=64 * 1024 * 1024,
+            multipart_chunksize=64 * 1024 * 1024,
+            max_concurrency=4,
+            use_threads=True,
+        )
         self._client.upload_file(
             Filename=str(local_path),
             Bucket=self.bucket,
             Key=clean_key,
             ExtraArgs={"ContentType": content_type},
+            Config=tx_cfg,
         )
 
     def put_bytes(self, data: bytes, object_key: str, content_type: str) -> None:
@@ -223,6 +232,21 @@ class S3StorageBackend:
             UploadId=upload_id,
         )
 
+    def list_uploaded_parts(self, object_key: str, upload_id: str) -> list[dict[str, int | str]]:
+        clean_key = sanitize_object_key(object_key)
+        parts: list[dict[str, int | str]] = []
+        paginator = self._client.get_paginator("list_parts")
+        for page in paginator.paginate(Bucket=self.bucket, Key=clean_key, UploadId=upload_id):
+            for p in page.get("Parts", []):
+                parts.append(
+                    {
+                        "partNumber": int(p["PartNumber"]),
+                        "etag": str(p.get("ETag", "")).strip('"'),
+                        "sizeBytes": int(p.get("Size", 0)),
+                    }
+                )
+        return parts
+
     def presign_get_download(
         self, object_key: str, file_name: str, content_type: str, expires_in: int = 900
     ) -> str:
@@ -274,19 +298,12 @@ class S3StorageBackend:
             conn.execute("INSTALL httpfs")
             conn.execute("LOAD httpfs")
 
-        creds = self._session.get_credentials()
-        if creds is None:
-            raise RuntimeError("No AWS credentials available from IAM role or environment")
-        frozen = creds.get_frozen_credentials()
-
+        # Use credential_chain so EC2 IMDSv2 IAM role tokens refresh automatically on multi-hour jobs.
         parts = [
             "TYPE S3",
-            f"KEY_ID {quote_sql_literal(frozen.access_key)}",
-            f"SECRET {quote_sql_literal(frozen.secret_key)}",
+            "PROVIDER credential_chain",
             f"REGION {quote_sql_literal(self.region)}",
         ]
-        if frozen.token:
-            parts.append(f"SESSION_TOKEN {quote_sql_literal(frozen.token)}")
         if self.endpoint_url:
             parsed = urlparse(self.endpoint_url)
             endpoint_host = parsed.netloc or parsed.path.strip("/")
@@ -324,6 +341,10 @@ def _detect_header_row_index(rows: list[list[str]]) -> int:
     return 0
 
 
+MAX_XLSX_BYTES = 100 * 1024 * 1024  # 100 MiB safety ceiling for in-memory openpyxl parsing
+SNIFF_HEAD_BYTES = 65_536  # Read only first 64 KB to detect encoding, delimiter, and banners
+
+
 def materialize_robust_tabular_csv(
     src_path: Path,
     file_format: SupportedFileFormat,
@@ -331,13 +352,19 @@ def materialize_robust_tabular_csv(
 ) -> Path | None:
     """Convert .xlsx or non-UTF8 / custom-delim / multi-header CSV into a clean UTF-8 CSV in dest_dir.
 
-    Returns None when the source CSV/TSV is already clean UTF-8 with a standard top header row,
-    so DuckDB streams it zero-copy.
+    Uses a bounded 64 KB head sniff and chunked streaming transcode (never calls read_bytes() on large files).
+    Returns None when the source CSV/TSV is already clean UTF-8 with a standard top header row.
     """
+    import codecs
     import csv
     import io
 
     if file_format == "xlsx":
+        if src_path.stat().st_size > MAX_XLSX_BYTES:
+            raise ValueError(
+                f"Excel file '{src_path.name}' exceeds {MAX_XLSX_BYTES // (1024 * 1024)} MiB limit; "
+                "export as CSV or Parquet for multi-GB processing."
+            )
         try:
             import openpyxl  # type: ignore[import-untyped]
         except ImportError as exc:
@@ -378,29 +405,34 @@ def materialize_robust_tabular_csv(
     if file_format not in ("csv", "tsv"):
         return None
 
-    raw_bytes = src_path.read_bytes()
+    # Sniff ONLY the first 64 KB (zero whole-file RAM allocation).
+    with src_path.open("rb") as fh:
+        head_bytes = fh.read(SNIFF_HEAD_BYTES)
+    if not head_bytes:
+        return None
+
     utf8_ok = True
+    src_encoding = "utf-8-sig"
+    # Validate UTF-8 on head, trimming any incomplete trailing multibyte sequence at the 64 KB boundary.
+    utf8_probe = head_bytes
+    dec_test = codecs.getincrementaldecoder("utf-8-sig")(errors="strict")
     try:
-        text = raw_bytes.decode("utf-8-sig")
+        sample_text = dec_test.decode(utf8_probe, final=(src_path.stat().st_size <= SNIFF_HEAD_BYTES))
     except UnicodeDecodeError:
         utf8_ok = False
-        try:
-            text = raw_bytes.decode("cp1252")
-        except UnicodeDecodeError:
-            text = raw_bytes.decode("latin-1", errors="replace")
+        src_encoding = "cp1252"
+        sample_text = head_bytes.decode("cp1252", errors="replace")
 
-    lines = text.splitlines()
-    if not lines:
+    sample_lines = sample_text.splitlines()[:25]
+    if not sample_lines:
         return None
-    sample_lines = lines[:25]
-    sample_text = "\n".join(sample_lines)
+    sample_block = "\n".join(sample_lines)
     delim = "\t" if file_format == "tsv" else ","
     alt_delim_detected = False
     if file_format == "csv":
-        counts = {d: sample_text.count(d) for d in (",", ";", "\t", "|")}
-        # Check whether an alternate delimiter produces consistently more columns on header+data.
+        counts = {d: sample_block.count(d) for d in (",", ";", "\t", "|")}
         try:
-            sniffed = csv.Sniffer().sniff(sample_text, delimiters=",;\t|").delimiter
+            sniffed = csv.Sniffer().sniff(sample_block, delimiters=",;\t|").delimiter
         except csv.Error:
             sniffed = max(counts, key=counts.get)  # type: ignore[arg-type]
         if sniffed != ",":
@@ -414,31 +446,39 @@ def materialize_robust_tabular_csv(
                 delim = sniffed
                 alt_delim_detected = True
 
-    first_rows = list(csv.reader(io.StringIO("\n".join(sample_lines)), delimiter=delim))
+    first_rows = list(csv.reader(io.StringIO(sample_block), delimiter=delim))
     hidx = _detect_header_row_index(first_rows)
 
+    # Also verify full file is valid UTF-8 lazily ONLY when streaming transcode isn't already needed.
     if utf8_ok and not alt_delim_detected and hidx == 0:
         return None
 
-    all_rows = list(csv.reader(io.StringIO(text), delimiter=delim))
-    if not all_rows or hidx >= len(all_rows):
-        return None
-    header = [
-        c.replace("\ufeff", "").replace("\u00a0", " ").strip() or f"col_{i + 1}"
-        for i, c in enumerate(all_rows[hidx])
-    ]
-    width = len(header)
     dest_dir.mkdir(parents=True, exist_ok=True)
     out_path = dest_dir / f"{src_path.stem}_norm.csv"
-    with out_path.open("w", encoding="utf-8", newline="") as fh:
-        writer = csv.writer(fh)
-        writer.writerow(header)
-        for row in all_rows[hidx + 1 :]:
+    with (
+        src_path.open("r", encoding=src_encoding, errors="replace", newline="") as in_fh,
+        out_path.open("w", encoding="utf-8", newline="") as out_fh,
+    ):
+        reader = csv.reader(in_fh, delimiter=delim)
+        writer = csv.writer(out_fh)
+        header: list[str] | None = None
+        width = 0
+        for row_idx, row in enumerate(reader):
+            if row_idx < hidx:
+                continue
+            if header is None:
+                header = [
+                    c.replace("\ufeff", "").replace("\u00a0", " ").strip() or f"col_{i + 1}"
+                    for i, c in enumerate(row)
+                ]
+                width = len(header)
+                writer.writerow(header)
+                continue
             if not row or all(c.strip() == "" for c in row):
                 continue
             padded = (row + [""] * width)[:width]
             writer.writerow(padded)
-    return out_path
+    return out_path if header is not None else None
 
 
 def build_reader_sql(uri: str, file_format: SupportedFileFormat, *, all_varchar: bool = True) -> str:

@@ -83,10 +83,17 @@ def detect_column_name_pii_types(column_name: str) -> set[PiiType]:
     return hits
 
 
+_CODE_IDENTIFIER_TOKENS = frozenset({"zip", "zipcode", "postal", "postalcode", "postcode", "pincode"})
+
+
 def is_sensitive_identifier_column(column_name: str) -> bool:
-    """True if column name suggests non-numeric identifier/PII data (avoid casting phone/SSN to int)."""
+    """True if column name suggests non-numeric identifier/PII/postal code (avoid losing leading zeros)."""
     hints = detect_column_name_pii_types(column_name)
-    return bool(hints)
+    if hints:
+        return True
+    norm = re.sub(r"[^a-z0-9]+", "_", column_name.strip().lower()).strip("_")
+    tokens = set(norm.split("_"))
+    return bool(tokens & _CODE_IDENTIFIER_TOKENS)
 
 
 @dataclass(frozen=True)

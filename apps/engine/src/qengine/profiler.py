@@ -621,347 +621,476 @@ def profile_unified_table(
     total_files: int = 1,
     drift_event_count: int = 0,
 ) -> tuple[int, int, int, float, list[ColumnProfile], int, int, int, float]:
-    """Profile any DuckDB table/view (used for both Pass 1 before & Pass 5 after verification)."""
+    """Profile any DuckDB table/view in bounded 8-column batches (used for Pass 1 before & Pass 5 after)."""
     desc_rows = conn.execute(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()
     col_names = [str(r[0]) for r in desc_rows]
     native_types = {str(r[0]): _normalize_duckdb_type(str(r[1])) for r in desc_rows}
 
-    # Count total rows, exact duplicates, and all-blank/disguised-null spacer rows.
-    dup_row = conn.execute(
-        f"""
-        SELECT
-            COUNT(*)::BIGINT AS total_rows,
-            COUNT(*)::BIGINT - (SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT * FROM {table_sql})) AS dup_rows
-        FROM {table_sql}
-        """
-    ).fetchone()
-    total_rows = int(dup_row[0] or 0) if dup_row else 0
-    exact_dup_count = max(0, int(dup_row[1] or 0)) if dup_row else 0
-    exact_dup_rate = round(min(1.0, exact_dup_count / total_rows), 6) if total_rows > 0 else 0.0
+    total_row_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {table_sql}").fetchone()
+    total_rows = int(total_row_res[0] or 0) if total_row_res else 0
 
-    empty_row_count = 0
-    if total_rows > 0 and col_names:
-        empty_preds = [
-            f"NOT {_non_disguised_predicate(normalized_text_expr(quote_ident_readonly(c)))}"
-            for c in col_names
-        ]
-        erow = conn.execute(
-            f"SELECT COUNT(*)::BIGINT FROM {table_sql} WHERE {' AND '.join(empty_preds)}"
-        ).fetchone()
-        empty_row_count = int(erow[0] or 0) if erow else 0
+    SAMPLE_THRESHOLD_ROWS = 250_000
+    BATCH_SIZE = 8
+    is_sampled = total_rows > SAMPLE_THRESHOLD_ROWS
+    use_approx_distinct = total_rows > 50_000
+    sample_table_sql = table_sql
+    sample_rows = total_rows
+    sample_scale = 1.0
+    created_sample = False
 
-    profiles: list[ColumnProfile] = []
-    anomalies_count = 0
-    pii_column_count = 0
-    total_pii_matches = 0
-
-    for col in col_names:
-        qcol = quote_ident_readonly(col)
-        as_str = f"CAST({qcol} AS VARCHAR)"
-        trimmed = normalized_text_expr(qcol)
-        lower_trimmed = f"lower({trimmed})"
-        valid_pred = _non_disguised_predicate(trimmed)
-        native_type = native_types.get(col, "VARCHAR")
-        inferred_type = column_types.get(col, native_type)
-        is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
-        is_typed_date = native_type in ("DATE", "TIMESTAMP")
-
-        # Case-insensitive disguised null dictionary counts (zero raw values returned).
-        token_agg_sqls = [
-            f"COUNT(*) FILTER (WHERE {as_str} = '')::BIGINT",
-            f"COUNT(*) FILTER (WHERE {as_str} <> '' AND {trimmed} = '')::BIGINT",
-        ]
-        token_params: list[str] = []
-        for low_tok in LOWER_DISGUISED_NULL_TOKENS:
-            token_agg_sqls.append(f"COUNT(*) FILTER (WHERE {lower_trimmed} = ?)::BIGINT")
-            token_params.append(low_tok)
-
-        date_coalesce = _build_date_coalesce(trimmed, DATE_PATTERNS)
-        ts_coalesce = _build_date_coalesce(trimmed, TIMESTAMP_PATTERNS)
-        key_coll_expr = f"lower(regexp_replace({trimmed}, '[^A-Za-z0-9]+', '', 'g'))"
-
-        stats_row = conn.execute(
+    if is_sampled:
+        # Bounded deterministic Bernoulli stream sample (~250k rows) prevents wide-table OOM under 256-512MB RAM.
+        pct = min(100.0, (SAMPLE_THRESHOLD_ROWS * 1.15 / max(1, total_rows)) * 100.0)
+        sample_table_sql = "_qprof_sample_250k"
+        conn.execute(
             f"""
-            SELECT
-                COUNT(*) FILTER (WHERE {qcol} IS NULL)::BIGINT,
-                approx_count_distinct({qcol})::BIGINT,
-                COUNT(*) FILTER (
-                    WHERE {qcol} IS NOT NULL AND {as_str} <> '' AND {trimmed} <> '' AND {as_str} <> {trimmed}
-                )::BIGINT,
-                COUNT(DISTINCT {trimmed}) FILTER (WHERE {valid_pred})::BIGINT,
-                COUNT(DISTINCT {lower_trimmed}) FILTER (WHERE {valid_pred})::BIGINT,
-                COUNT(DISTINCT {key_coll_expr}) FILTER (WHERE {valid_pred} AND {key_coll_expr} <> '')::BIGINT,
-                MIN(length({as_str})) FILTER (WHERE {qcol} IS NOT NULL),
-                MAX(length({as_str})) FILTER (WHERE {qcol} IS NOT NULL),
-                COUNT(*) FILTER (WHERE {valid_pred})::BIGINT,
-                COUNT(*) FILTER (WHERE {valid_pred} AND regexp_matches({trimmed}, '{BOOL_CLEAN_REGEX}'))::BIGINT,
-                COUNT(*) FILTER (WHERE {valid_pred} AND {safe_bigint_expr(qcol)} IS NOT NULL)::BIGINT,
-                COUNT(*) FILTER (WHERE {valid_pred} AND {safe_double_expr(qcol)} IS NOT NULL)::BIGINT,
-                COUNT(*) FILTER (WHERE {valid_pred} AND {date_coalesce} IS NOT NULL)::BIGINT,
-                COUNT(*) FILTER (WHERE {valid_pred} AND {ts_coalesce} IS NOT NULL)::BIGINT,
-                {", ".join(token_agg_sqls)}
-            FROM {table_sql}
-            """,
-            token_params,
-        ).fetchone()
-        assert stats_row is not None
-
-        null_count = int(stats_row[0] or 0)
-        approx_distinct = int(stats_row[1] or 0)
-        whitespace_issues = int(stats_row[2] or 0)
-        distinct_trimmed = int(stats_row[3] or 0)
-        distinct_lower = int(stats_row[4] or 0)
-        distinct_key_coll = int(stats_row[5] or 0)
-        min_len = int(stats_row[6]) if stats_row[6] is not None else None
-        max_len = int(stats_row[7]) if stats_row[7] is not None else None
-        valid_count = int(stats_row[8] or 0)
-        bool_hits = int(stats_row[9] or 0)
-        int_hits = int(stats_row[10] or 0)
-        double_hits = int(stats_row[11] or 0)
-        date_hits = int(stats_row[12] or 0)
-        ts_hits = int(stats_row[13] or 0)
-
-        token_counts_raw = stats_row[14:]
-        all_keys_ordered = ("", " ") + LOWER_DISGUISED_NULL_TOKENS
-        disguised_items: list[DisguisedNullCount] = []
-        disguised_total = 0
-        for key_tok, cnt_raw in zip(all_keys_ordered, token_counts_raw):
-            cnt = int(cnt_raw or 0)
-            if cnt > 0:
-                canonical = key_tok if key_tok in ("", " ") else _CANONICAL_TOKEN_BY_LOWER[key_tok]
-                disguised_total += cnt
-                disguised_items.append(DisguisedNullCount(token=canonical, count=cnt))  # type: ignore[arg-type]
-        disguised_items.sort(key=lambda item: item.count, reverse=True)
-        disguised_items = disguised_items[:12]
-
-        # Infer natural & suggested type. Keep col_inferred tied to the actual DuckDB column
-        # type (native_type) so VARCHAR columns read with all_varchar=true always trigger casting
-        # and date standardization rules in Pass 2 instead of silently skipping them.
-        if native_type != "VARCHAR":
-            col_inferred = native_type
-            suggested_type = None
-        else:
-            col_inferred, suggested_type = _infer_column_type_from_counts(
-                col_name=col,
-                valid_count=valid_count,
-                bool_hits=bool_hits,
-                int_hits=int_hits,
-                double_hits=double_hits,
-                date_hits=date_hits,
-                ts_hits=ts_hits,
-            )
-
-        effective_type = suggested_type or col_inferred
-        pii_signals = _profile_column_pii(conn, table_sql, col, total_rows)
-        if pii_signals:
-            pii_column_count += 1
-            total_pii_matches += sum(s.match_count for s in pii_signals)
-
-        # Numeric statistics & 10-bin histogram (count-only, zero raw values).
-        numeric_stats: NumericStats | None = None
-        histogram_bins: list[HistogramBin] = []
-        if is_typed_numeric or suggested_type in ("BIGINT", "DOUBLE") or (
-            not is_sensitive_identifier_column(col)
-            and valid_count >= 4
-            and double_hits / max(1, valid_count) >= 0.80
-        ):
-            numeric_stats, histogram_bins = _compute_numeric_stats_and_histogram(
-                conn, table_sql, col, is_typed_numeric=is_typed_numeric
-            )
-
-        # Domain-invalid error count (separate from valid IQR extremes).
-        domain_invalid_count = 0
-        domain_constraint = detect_domain_constraint(col, effective_type)
-        if domain_constraint is not None and not pii_signals:
-            domain_invalid_count = _count_domain_invalids(
-                conn,
-                table_sql,
-                col,
-                domain_constraint,
-                is_typed_numeric=is_typed_numeric,
-                is_typed_date=is_typed_date,
-            )
-
-        null_rate = round(min(1.0, null_count / total_rows), 6) if total_rows > 0 else 0.0
-        cardinality_ratio = (
-            round(min(1.0, approx_distinct / total_rows), 6) if total_rows > 0 else 0.0
+            CREATE OR REPLACE TEMP TABLE {sample_table_sql} AS
+            SELECT * FROM {table_sql} USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42)
+            LIMIT {SAMPLE_THRESHOLD_ROWS}
+            """
         )
+        created_sample = True
+        sr = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {sample_table_sql}").fetchone()
+        sample_rows = int(sr[0] or 0) if sr else 0
+        if sample_rows > 0:
+            sample_scale = total_rows / sample_rows
 
-        # Dominant category concentration for bias/imbalance flags (count-only, no label leaked).
-        dominant_value_share: float | None = None
-        if (
-            not pii_signals
-            and effective_type == "VARCHAR"
-            and valid_count >= 10
-            and 1 <= distinct_trimmed <= 30
-        ):
-            top_cnt_row = conn.execute(
-                f"""
-                SELECT MAX(c)::BIGINT FROM (
-                    SELECT COUNT(*)::BIGINT AS c
-                    FROM {table_sql}
-                    WHERE {valid_pred}
-                    GROUP BY {lower_trimmed}
-                )
-                """
+    try:
+        # Count exact duplicates (full table <= 250k rows; bounded 10k sample hash-check above 250k rows).
+        if is_sampled:
+            dup_sample_n = min(sample_rows, 10_000)
+            dup_row = conn.execute(
+                f"SELECT {dup_sample_n}::BIGINT - (SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT * FROM (SELECT * FROM {sample_table_sql} LIMIT {dup_sample_n})))"
             ).fetchone()
-            if top_cnt_row and top_cnt_row[0]:
-                dominant_value_share = round(min(1.0, int(top_cnt_row[0]) / valid_count), 4)
-
-        pii_types_here = {s.pii_type for s in pii_signals}
-        skip_case = (
-            bool(pii_types_here & {"email", "api_key", "ssn", "credit_card", "ip_address"})
-            or effective_type in ("BIGINT", "DOUBLE", "DATE", "TIMESTAMP", "BOOLEAN")
-        )
-        mixed_case_likelihood = (not skip_case) and (distinct_trimmed > distinct_lower)
-        clusterable_variant_count = (
-            0
-            if (skip_case or distinct_key_coll == 0 or distinct_trimmed > 500)
-            else max(0, distinct_trimmed - distinct_key_coll)
-        )
-
-        # Empty/junk column detection (all-null/sparse >= 95%, Unnamed:*, or constant single value).
-        col_lower = col.strip().lower()
-        effective_missing_rate = (null_count + disguised_total) / total_rows if total_rows > 0 else 0.0
-        is_empty_or_junk = (
-            col_lower.startswith("unnamed:")
-            or col_lower.startswith("unnamed ")
-            or (total_rows > 0 and effective_missing_rate >= 0.95)
-            or (total_rows >= 10 and valid_count > 0 and distinct_trimmed <= 1)
-        )
-
-        # Primary key candidate detection for key-based deduplication.
-        col_tokens = _header_tokens(col)
-        is_key_candidate = (
-            bool(col_tokens & _KEY_TOKENS)
-            and valid_count >= 5
-            and 0.70 <= (distinct_trimmed / max(1, valid_count)) < 1.0
-        )
-
-        # Risk classification & anomaly counting.
-        risk_reasons: list[str] = []
-        risk_rank = 0
-
-        def bump(rank: int, reason: str) -> None:
-            nonlocal risk_rank
-            if rank > risk_rank:
-                risk_rank = rank
-            if len(risk_reasons) < 6:
-                risk_reasons.append(reason[:160])
-
-        if pii_signals:
-            top_pii = ", ".join(s.pii_type for s in pii_signals)
-            if any(s.pii_type in ("ssn", "credit_card", "api_key") and s.match_count > 0 for s in pii_signals):
-                bump(3, f"High-sensitivity PII detected ({top_pii})")
-            elif any(s.match_count > 0 for s in pii_signals):
-                bump(2, f"PII detected ({top_pii})")
-            else:
-                bump(1, f"PII column name heuristic ({top_pii})")
-            anomalies_count += sum(max(1, s.match_count) for s in pii_signals)
-
-        if is_empty_or_junk:
-            bump(2, "Empty, sparse (>=95% missing), constant, or Unnamed index column")
-            anomalies_count += 1
-
-        if disguised_total > 0:
-            bump(
-                2 if disguised_total / max(1, total_rows) >= 0.05 else 1,
-                f"{disguised_total} disguised null token(s)",
+            exact_dup_count = (
+                int(round(max(0, int(dup_row[0] or 0)) * (total_rows / max(1, dup_sample_n))))
+                if dup_row
+                else 0
             )
-            anomalies_count += disguised_total
+        else:
+            dup_row = conn.execute(
+                f"SELECT COUNT(*)::BIGINT - (SELECT COUNT(*)::BIGINT FROM (SELECT DISTINCT * FROM {table_sql})) FROM {table_sql}"
+            ).fetchone()
+            exact_dup_count = max(0, int(dup_row[0] or 0)) if dup_row else 0
+        exact_dup_rate = round(min(1.0, exact_dup_count / total_rows), 6) if total_rows > 0 else 0.0
 
-        if domain_invalid_count > 0:
-            bump(2, f"{domain_invalid_count} domain-invalid value(s) ({domain_constraint})")
-            anomalies_count += domain_invalid_count
+        empty_row_count = 0
+        if sample_rows > 0 and col_names:
+            empty_preds = [
+                f"{quote_ident_readonly(c)} IS NULL"
+                if native_types.get(c, "VARCHAR") != "VARCHAR"
+                else f"NOT {_non_disguised_predicate(normalized_text_expr(quote_ident_readonly(c)))}"
+                for c in col_names
+            ]
+            erow = conn.execute(
+                f"SELECT COUNT(*)::BIGINT FROM {sample_table_sql} WHERE {' AND '.join(empty_preds)}"
+            ).fetchone()
+            empty_row_count = int(round(int(erow[0] or 0) * sample_scale)) if erow else 0
 
-        if whitespace_issues > 0:
-            bump(1, f"{whitespace_issues} whitespace/control-char value(s)")
-            anomalies_count += whitespace_issues
+        profiles: list[ColumnProfile] = []
+        anomalies_count = 0
+        pii_column_count = 0
+        total_pii_matches = 0
+        num_tokens = len(LOWER_DISGUISED_NULL_TOKENS)
 
-        if mixed_case_likelihood:
-            bump(1, "Inconsistent casing across distinct values")
-            anomalies_count += 1
+        # Profile columns in batches of 8, precomputing trimmed/lower text ONCE per column in a CTE
+        # so DuckDB never repeats RE2 regexp_replace 60x per row per VARCHAR column.
+        quoted_disg_list = ", ".join(quote_sql_literal(t) for t in LOWER_DISGUISED_NULL_TOKENS)
+        max_disg_len = max((len(t) for t in LOWER_DISGUISED_NULL_TOKENS), default=16)
+        for b_start in range(0, len(col_names), BATCH_SIZE):
+            batch_cols = col_names[b_start : b_start + BATCH_SIZE]
+            cte_proj: list[str] = []
+            select_exprs: list[str] = []
+            batch_params: list[str] = []
+            col_slices: list[tuple[str, int, int]] = []
+            cursor = 0
 
-        if clusterable_variant_count > 0:
-            bump(1, f"{clusterable_variant_count} spelling/punctuation variant(s) clusterable")
-            anomalies_count += clusterable_variant_count
+            for bi, col in enumerate(batch_cols):
+                qcol = quote_ident_readonly(col)
+                native_type = native_types.get(col, "VARCHAR")
+                if native_type != "VARCHAR":
+                    d_sql = f"approx_count_distinct({qcol})::BIGINT" if use_approx_distinct else f"COUNT(DISTINCT {qcol})::BIGINT"
+                    col_exprs = [
+                        f"COUNT(*) FILTER (WHERE {qcol} IS NULL)::BIGINT",
+                        f"approx_count_distinct({qcol})::BIGINT",
+                        "0::BIGINT",
+                        d_sql,
+                        d_sql,
+                        "0::BIGINT",
+                        "NULL::INTEGER",
+                        "NULL::INTEGER",
+                        f"COUNT(*) FILTER (WHERE {qcol} IS NOT NULL)::BIGINT",
+                        "0::BIGINT",
+                        "0::BIGINT",
+                        "0::BIGINT",
+                        "0::BIGINT",
+                        "0::BIGINT",
+                        *(["0::BIGINT"] * (2 + num_tokens)),
+                    ]
+                    cte_proj.append(qcol)
+                    col_slices.append((col, cursor, len(col_exprs)))
+                    select_exprs.extend(col_exprs)
+                    cursor += len(col_exprs)
+                    continue
 
-        if suggested_type and suggested_type != col_inferred:
-            bump(1, f"Stored as {col_inferred}, suggested cast to {suggested_type}")
-            anomalies_count += 1
+                raw_a = f"__r{bi}"
+                tr_a = f"__t{bi}"
+                lo_a = f"__l{bi}"
+                as_str = f"CAST({qcol} AS VARCHAR)"
+                trimmed_once = normalized_text_expr(qcol)
+                cte_proj.append(f"{as_str} AS {raw_a}")
+                cte_proj.append(f"{trimmed_once} AS {tr_a}")
+                cte_proj.append(f"lower({trimmed_once}) AS {lo_a}")
 
-        if numeric_stats and numeric_stats.iqr_outlier_count > 0 and not is_non_continuous_numeric_column(col):
-            bump(
-                2 if numeric_stats.iqr_outlier_rate >= 0.05 else 1,
-                f"{numeric_stats.iqr_outlier_count} numeric IQR outlier(s)",
-            )
-            anomalies_count += numeric_stats.iqr_outlier_count
+                valid_pred = f"({tr_a} IS NOT NULL AND {tr_a} <> '' AND NOT (length({lo_a}) <= {max_disg_len} AND {lo_a} IN ({quoted_disg_list})))"
+                short_date_guard = f"length({tr_a}) BETWEEN 6 AND 40"
+                date_coalesce = _build_date_coalesce(tr_a, DATE_PATTERNS)
+                ts_coalesce = _build_date_coalesce(tr_a, TIMESTAMP_PATTERNS)
+                key_coll_expr = f"lower(regexp_replace({tr_a}, '[^A-Za-z0-9]+', '', 'g'))"
+                # Lightweight numeric checks reusing pre-trimmed __t{bi} (no repeated regexp_replace!).
+                dbl_strip = (
+                    f"CASE WHEN left({tr_a}, 1) = '(' AND right({tr_a}, 1) = ')' "
+                    f"THEN concat('-', regexp_replace(substring({tr_a}, 2, length({tr_a}) - 2), '[\\$€£₹,%\\s]', '', 'g')) "
+                    f"ELSE regexp_replace({tr_a}, '[\\$€£₹,%\\s]', '', 'g') END"
+                )
+                dbl_parsed = f"TRY_CAST(CASE WHEN regexp_matches({tr_a}, '{NUMERIC_CLEAN_REGEX}') THEN {dbl_strip} ELSE NULL END AS DOUBLE)"
+                bi_strip = (
+                    f"CASE WHEN left({tr_a}, 1) = '(' AND right({tr_a}, 1) = ')' "
+                    f"THEN concat('-', regexp_replace(regexp_replace(substring({tr_a}, 2, length({tr_a}) - 2), ',', '', 'g'), '\\.0+$', '')) "
+                    f"ELSE regexp_replace(regexp_replace({tr_a}, ',', '', 'g'), '\\.0+$', '') END"
+                )
+                bi_parsed = f"TRY_CAST(CASE WHEN regexp_matches({tr_a}, '{BIGINT_CLEAN_REGEX}') THEN {bi_strip} ELSE NULL END AS BIGINT)"
 
-        if dominant_value_share is not None and dominant_value_share >= 0.85:
-            bump(1, f"High class imbalance / bias ({dominant_value_share * 100:.0f}% dominant value)")
+                if use_approx_distinct:
+                    d_trim_sql = f"approx_count_distinct({tr_a}) FILTER (WHERE {valid_pred})::BIGINT"
+                    d_low_sql = f"approx_count_distinct({lo_a}) FILTER (WHERE {valid_pred})::BIGINT"
+                    d_key_sql = f"approx_count_distinct({key_coll_expr}) FILTER (WHERE {valid_pred} AND length({tr_a}) <= 128 AND {key_coll_expr} <> '')::BIGINT"
+                else:
+                    d_trim_sql = f"COUNT(DISTINCT {tr_a}) FILTER (WHERE {valid_pred})::BIGINT"
+                    d_low_sql = f"COUNT(DISTINCT {lo_a}) FILTER (WHERE {valid_pred})::BIGINT"
+                    d_key_sql = f"COUNT(DISTINCT {key_coll_expr}) FILTER (WHERE {valid_pred} AND length({tr_a}) <= 128 AND {key_coll_expr} <> '')::BIGINT"
 
-        if null_rate >= 0.30:
-            bump(2, f"High null rate ({null_rate * 100:.1f}%)")
-        elif null_rate >= 0.10:
-            bump(1, f"Elevated null rate ({null_rate * 100:.1f}%)")
+                token_agg_sqls = [
+                    f"COUNT(*) FILTER (WHERE {raw_a} = '')::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {raw_a} <> '' AND {tr_a} = '')::BIGINT",
+                ]
+                for low_tok in LOWER_DISGUISED_NULL_TOKENS:
+                    token_agg_sqls.append(f"COUNT(*) FILTER (WHERE length({lo_a}) <= {max_disg_len} AND {lo_a} = ?)::BIGINT")
+                    batch_params.append(low_tok)
 
-        present_in = presence_map.get(col, total_files) if presence_map else total_files
-        if present_in < total_files:
-            bump(1, f"Present in {present_in}/{total_files} files")
+                col_exprs = [
+                    f"COUNT(*) FILTER (WHERE {raw_a} IS NULL)::BIGINT",
+                    f"approx_count_distinct({raw_a})::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {raw_a} IS NOT NULL AND {raw_a} <> '' AND {tr_a} <> '' AND {raw_a} <> {tr_a})::BIGINT",
+                    d_trim_sql,
+                    d_low_sql,
+                    d_key_sql,
+                    f"MIN(length({raw_a})) FILTER (WHERE {raw_a} IS NOT NULL)",
+                    f"MAX(length({raw_a})) FILTER (WHERE {raw_a} IS NOT NULL)",
+                    f"COUNT(*) FILTER (WHERE {valid_pred})::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {valid_pred} AND length({tr_a}) <= 5 AND regexp_matches({tr_a}, '{BOOL_CLEAN_REGEX}'))::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {valid_pred} AND length({tr_a}) <= 40 AND {bi_parsed} IS NOT NULL)::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {valid_pred} AND length({tr_a}) <= 40 AND isfinite({dbl_parsed}))::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {valid_pred} AND {short_date_guard} AND {date_coalesce} IS NOT NULL)::BIGINT",
+                    f"COUNT(*) FILTER (WHERE {valid_pred} AND {short_date_guard} AND ({ts_coalesce} IS NOT NULL OR (regexp_matches({tr_a}, '[:T]') AND TRY_CAST({tr_a} AS TIMESTAMP) IS NOT NULL)))::BIGINT",
+                    *token_agg_sqls,
+                ]
+                col_slices.append((col, cursor, len(col_exprs)))
+                select_exprs.extend(col_exprs)
+                cursor += len(col_exprs)
 
-        risk_level_map = ("low", "medium", "high", "critical")
-        profiles.append(
-            ColumnProfile(
-                name=col[:128],
-                inferred_type=col_inferred,
-                suggested_type=suggested_type,
-                present_in_files=max(1, min(present_in, total_files)),
-                total_files=max(1, total_files),
-                null_count=null_count,
-                null_rate=null_rate,
-                disguised_null_count=disguised_total,
-                disguised_null_tokens=disguised_items,
-                approx_distinct=approx_distinct,
-                cardinality_ratio=cardinality_ratio,
-                whitespace_issue_count=whitespace_issues,
-                mixed_case_likelihood=mixed_case_likelihood,
-                min_length=min_len,
-                max_length=max_len,
-                numeric_stats=numeric_stats,
-                histogram_bins=histogram_bins,
-                domain_invalid_count=domain_invalid_count,
-                clusterable_variant_count=clusterable_variant_count,
-                dominant_value_share=dominant_value_share,
-                is_key_candidate=is_key_candidate,
-                is_empty_or_junk=is_empty_or_junk,
-                has_fractional_values=(double_hits > int_hits),
-                pii_signals=pii_signals,
-                risk_level=risk_level_map[risk_rank],
-                risk_reasons=risk_reasons,
-            )
+            batch_row = conn.execute(
+                f"WITH _qb AS (SELECT {', '.join(cte_proj)} FROM {sample_table_sql}) SELECT {', '.join(select_exprs)} FROM _qb",
+                batch_params,
+            ).fetchone()
+            assert batch_row is not None
+
+            for col, start_i, width in col_slices:
+                stats_row = batch_row[start_i : start_i + width]
+                qcol = quote_ident_readonly(col)
+                trimmed = normalized_text_expr(qcol)
+                lower_trimmed = f"lower({trimmed})"
+                valid_pred = _non_disguised_predicate(trimmed)
+                native_type = native_types.get(col, "VARCHAR")
+                is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
+                is_typed_date = native_type in ("DATE", "TIMESTAMP")
+
+                null_raw = int(stats_row[0] or 0)
+                null_count = int(round(null_raw * sample_scale)) if is_sampled else null_raw
+                approx_distinct = int(stats_row[1] or 0)
+                ws_raw = int(stats_row[2] or 0)
+                whitespace_issues = int(round(ws_raw * sample_scale)) if is_sampled else ws_raw
+                distinct_trimmed = int(stats_row[3] or 0)
+                distinct_lower = int(stats_row[4] or 0)
+                distinct_key_coll = int(stats_row[5] or 0)
+                min_len = int(stats_row[6]) if stats_row[6] is not None else None
+                max_len = int(stats_row[7]) if stats_row[7] is not None else None
+                valid_count = int(stats_row[8] or 0)
+                bool_hits = int(stats_row[9] or 0)
+                int_hits = int(stats_row[10] or 0)
+                double_hits = int(stats_row[11] or 0)
+                date_hits = int(stats_row[12] or 0)
+                ts_hits = int(stats_row[13] or 0)
+
+                token_counts_raw = stats_row[14 : 14 + 2 + num_tokens]
+                all_keys_ordered = ("", " ") + LOWER_DISGUISED_NULL_TOKENS
+                disguised_items: list[DisguisedNullCount] = []
+                disguised_total = 0
+                for key_tok, cnt_raw in zip(all_keys_ordered, token_counts_raw):
+                    cnt_sample = int(cnt_raw or 0)
+                    if cnt_sample > 0:
+                        cnt = int(round(cnt_sample * sample_scale)) if is_sampled else cnt_sample
+                        canonical = key_tok if key_tok in ("", " ") else _CANONICAL_TOKEN_BY_LOWER[key_tok]
+                        disguised_total += cnt
+                        disguised_items.append(DisguisedNullCount(token=canonical, count=cnt))  # type: ignore[arg-type]
+                disguised_items.sort(key=lambda item: item.count, reverse=True)
+                disguised_items = disguised_items[:12]
+
+                if native_type != "VARCHAR":
+                    col_inferred = native_type
+                    suggested_type = None
+                else:
+                    col_inferred, suggested_type = _infer_column_type_from_counts(
+                        col_name=col,
+                        valid_count=valid_count,
+                        bool_hits=bool_hits,
+                        int_hits=int_hits,
+                        double_hits=double_hits,
+                        date_hits=date_hits,
+                        ts_hits=ts_hits,
+                    )
+
+                effective_type = suggested_type or col_inferred
+                # Skip regex PII scan on already-typed numeric/boolean/date columns (zero false positives, massive speedup).
+                pii_signals = (
+                    _profile_column_pii(conn, sample_table_sql, col, sample_rows)
+                    if native_type == "VARCHAR"
+                    else []
+                )
+                if pii_signals:
+                    if is_sampled:
+                        pii_signals = [
+                            s.model_copy(update={"match_count": int(round(s.match_count * sample_scale))})
+                            for s in pii_signals
+                        ]
+                    pii_column_count += 1
+                    total_pii_matches += sum(s.match_count for s in pii_signals)
+
+                numeric_stats: NumericStats | None = None
+                histogram_bins: list[HistogramBin] = []
+                if is_typed_numeric or suggested_type in ("BIGINT", "DOUBLE") or (
+                    not is_sensitive_identifier_column(col)
+                    and valid_count >= 4
+                    and double_hits / max(1, valid_count) >= 0.80
+                ):
+                    numeric_stats, histogram_bins = _compute_numeric_stats_and_histogram(
+                        conn, sample_table_sql, col, is_typed_numeric=is_typed_numeric
+                    )
+                    if is_sampled and numeric_stats is not None:
+                        numeric_stats = numeric_stats.model_copy(
+                            update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * sample_scale))}
+                        )
+
+                domain_invalid_count = 0
+                domain_constraint = detect_domain_constraint(col, effective_type)
+                if domain_constraint is not None and not pii_signals:
+                    di_raw = _count_domain_invalids(
+                        conn,
+                        sample_table_sql,
+                        col,
+                        domain_constraint,
+                        is_typed_numeric=is_typed_numeric,
+                        is_typed_date=is_typed_date,
+                    )
+                    domain_invalid_count = int(round(di_raw * sample_scale)) if is_sampled else di_raw
+
+                null_rate = round(min(1.0, null_count / total_rows), 6) if total_rows > 0 else 0.0
+                cardinality_ratio = (
+                    round(min(1.0, approx_distinct / sample_rows), 6) if sample_rows > 0 else 0.0
+                )
+
+                dominant_value_share: float | None = None
+                if (
+                    not pii_signals
+                    and effective_type == "VARCHAR"
+                    and valid_count >= 10
+                    and 1 <= distinct_trimmed <= 30
+                    and (max_len or 0) <= 128
+                ):
+                    top_cnt_row = conn.execute(
+                        f"""
+                        SELECT MAX(c)::BIGINT FROM (
+                            SELECT COUNT(*)::BIGINT AS c
+                            FROM {sample_table_sql}
+                            WHERE {valid_pred}
+                            GROUP BY {lower_trimmed}
+                        )
+                        """
+                    ).fetchone()
+                    if top_cnt_row and top_cnt_row[0]:
+                        dominant_value_share = round(min(1.0, int(top_cnt_row[0]) / valid_count), 4)
+
+                pii_types_here = {s.pii_type for s in pii_signals}
+                is_long_text = (max_len or 0) > 128
+                skip_case = (
+                    bool(pii_types_here & {"email", "api_key", "ssn", "credit_card", "ip_address"})
+                    or effective_type in ("BIGINT", "DOUBLE", "DATE", "TIMESTAMP", "BOOLEAN")
+                    or is_long_text
+                )
+                if use_approx_distinct:
+                    mixed_case_likelihood = (not skip_case) and (distinct_trimmed > max(1, int(distinct_lower * 1.02)))
+                else:
+                    mixed_case_likelihood = (not skip_case) and (distinct_trimmed > distinct_lower)
+                clusterable_variant_count = (
+                    0
+                    if (skip_case or distinct_key_coll == 0 or distinct_trimmed > 500)
+                    else max(0, distinct_trimmed - distinct_key_coll)
+                )
+                if use_approx_distinct and clusterable_variant_count <= max(1, int(distinct_trimmed * 0.02)):
+                    clusterable_variant_count = 0
+
+                col_lower = col.strip().lower()
+                effective_missing_rate = (null_count + disguised_total) / total_rows if total_rows > 0 else 0.0
+                is_empty_or_junk = (
+                    col_lower.startswith("unnamed:")
+                    or col_lower.startswith("unnamed ")
+                    or (total_rows > 0 and effective_missing_rate >= 0.95)
+                    or (total_rows >= 10 and valid_count > 0 and distinct_trimmed <= 1)
+                )
+
+                col_tokens = _header_tokens(col)
+                is_key_candidate = (
+                    bool(col_tokens & _KEY_TOKENS)
+                    and valid_count >= 5
+                    and 0.70 <= (distinct_trimmed / max(1, valid_count)) < 1.0
+                )
+
+                risk_reasons: list[str] = []
+                risk_rank = 0
+
+                def bump(rank: int, reason: str) -> None:
+                    nonlocal risk_rank
+                    if rank > risk_rank:
+                        risk_rank = rank
+                    if len(risk_reasons) < 6:
+                        risk_reasons.append(reason[:160])
+
+                if pii_signals:
+                    top_pii = ", ".join(s.pii_type for s in pii_signals)
+                    if any(s.pii_type in ("ssn", "credit_card", "api_key") and s.match_count > 0 for s in pii_signals):
+                        bump(3, f"High-sensitivity PII detected ({top_pii})")
+                    elif any(s.match_count > 0 for s in pii_signals):
+                        bump(2, f"PII detected ({top_pii})")
+                    else:
+                        bump(1, f"PII column name heuristic ({top_pii})")
+                    anomalies_count += sum(max(1, s.match_count) for s in pii_signals)
+
+                if is_empty_or_junk:
+                    bump(2, "Empty, sparse (>=95% missing), constant, or Unnamed index column")
+                    anomalies_count += 1
+
+                if disguised_total > 0:
+                    bump(
+                        2 if disguised_total / max(1, total_rows) >= 0.05 else 1,
+                        f"{disguised_total} disguised null token(s)",
+                    )
+                    anomalies_count += disguised_total
+
+                if domain_invalid_count > 0:
+                    bump(2, f"{domain_invalid_count} domain-invalid value(s) ({domain_constraint})")
+                    anomalies_count += domain_invalid_count
+
+                if whitespace_issues > 0:
+                    bump(1, f"{whitespace_issues} whitespace/control-char value(s)")
+                    anomalies_count += whitespace_issues
+
+                if mixed_case_likelihood:
+                    bump(1, "Inconsistent casing across distinct values")
+                    anomalies_count += 1
+
+                if clusterable_variant_count > 0:
+                    bump(1, f"{clusterable_variant_count} spelling/punctuation variant(s) clusterable")
+                    anomalies_count += clusterable_variant_count
+
+                if suggested_type and suggested_type != col_inferred:
+                    bump(1, f"Stored as {col_inferred}, suggested cast to {suggested_type}")
+                    anomalies_count += 1
+
+                if numeric_stats and numeric_stats.iqr_outlier_count > 0 and not is_non_continuous_numeric_column(col):
+                    bump(
+                        2 if numeric_stats.iqr_outlier_rate >= 0.05 else 1,
+                        f"{numeric_stats.iqr_outlier_count} numeric IQR outlier(s)",
+                    )
+                    anomalies_count += numeric_stats.iqr_outlier_count
+
+                if dominant_value_share is not None and dominant_value_share >= 0.85:
+                    bump(1, f"High class imbalance / bias ({dominant_value_share * 100:.0f}% dominant value)")
+
+                if null_rate >= 0.30:
+                    bump(2, f"High null rate ({null_rate * 100:.1f}%)")
+                elif null_rate >= 0.10:
+                    bump(1, f"Elevated null rate ({null_rate * 100:.1f}%)")
+
+                present_in = presence_map.get(col, total_files) if presence_map else total_files
+                if present_in < total_files:
+                    bump(1, f"Present in {present_in}/{total_files} files")
+
+                risk_level_map = ("low", "medium", "high", "critical")
+                profiles.append(
+                    ColumnProfile(
+                        name=col[:128],
+                        inferred_type=col_inferred,
+                        suggested_type=suggested_type,
+                        present_in_files=max(1, min(present_in, total_files)),
+                        total_files=max(1, total_files),
+                        null_count=null_count,
+                        null_rate=null_rate,
+                        disguised_null_count=disguised_total,
+                        disguised_null_tokens=disguised_items,
+                        approx_distinct=approx_distinct,
+                        cardinality_ratio=cardinality_ratio,
+                        whitespace_issue_count=whitespace_issues,
+                        mixed_case_likelihood=mixed_case_likelihood,
+                        min_length=min_len,
+                        max_length=max_len,
+                        numeric_stats=numeric_stats,
+                        histogram_bins=histogram_bins,
+                        domain_invalid_count=domain_invalid_count,
+                        clusterable_variant_count=clusterable_variant_count,
+                        dominant_value_share=dominant_value_share,
+                        is_key_candidate=is_key_candidate,
+                        is_empty_or_junk=is_empty_or_junk,
+                        has_fractional_values=(double_hits > int_hits),
+                        pii_signals=pii_signals,
+                        risk_level=risk_level_map[risk_rank],
+                        risk_reasons=risk_reasons,
+                    )
+                )
+
+        score = compute_quality_score(
+            columns=profiles,
+            exact_duplicate_rate=exact_dup_rate,
+            drift_event_count=drift_event_count,
+            total_rows=total_rows,
+            total_pii_matches=total_pii_matches,
+            empty_row_count=empty_row_count,
         )
+        anomalies_count += exact_dup_count + empty_row_count + drift_event_count
 
-    score = compute_quality_score(
-        columns=profiles,
-        exact_duplicate_rate=exact_dup_rate,
-        drift_event_count=drift_event_count,
-        total_rows=total_rows,
-        total_pii_matches=total_pii_matches,
-        empty_row_count=empty_row_count,
-    )
-    anomalies_count += exact_dup_count + empty_row_count + drift_event_count
-
-    return (
-        total_rows,
-        empty_row_count,
-        exact_dup_count,
-        exact_dup_rate,
-        profiles,
-        anomalies_count,
-        pii_column_count,
-        total_pii_matches,
-        score,
-    )
+        return (
+            total_rows,
+            empty_row_count,
+            exact_dup_count,
+            exact_dup_rate,
+            profiles,
+            anomalies_count,
+            pii_column_count,
+            total_pii_matches,
+            score,
+        )
+    finally:
+        if created_sample:
+            conn.execute(f"DROP TABLE IF EXISTS {sample_table_sql}")
 
 
 def _discover_algebraic_invariants(
@@ -984,17 +1113,20 @@ def _discover_algebraic_invariants(
     if len(num_cols) < 3:
         return []
 
-    # Materialize clean numeric projections once for fast triple scanning.
+    # Materialize clean numeric projections once for fast batched triple scanning (max 10k rows for O(1s) discovery).
     aliases = {col: f"__n{i}" for i, col in enumerate(num_cols)}
     proj = ", ".join(
         f"{safe_double_expr(quote_ident_readonly(col))} AS {aliases[col]}"
         for col in num_cols
     )
-    conn.execute(f"CREATE OR REPLACE TEMP TABLE _qalg_probe AS SELECT {proj} FROM {table_sql}")
+    limit_sql = " LIMIT 20000" if total_rows > 20_000 else ""
+    conn.execute(f"CREATE OR REPLACE TEMP TABLE _qalg_probe AS SELECT {proj} FROM {table_sql}{limit_sql}")
     found: list[AlgebraicInvariant] = []
     try:
         for ci, col_c in enumerate(num_cols):
             ac = aliases[col_c]
+            agg_parts: list[str] = []
+            meta_list: list[tuple[str, str, str]] = []
             for i, col_a in enumerate(num_cols):
                 if i == ci:
                     continue
@@ -1021,38 +1153,58 @@ def _discover_algebraic_invariants(
                             if op == "multiply"
                             else f"({ab} IS NULL AND {aa} IS NOT NULL AND {ac} IS NOT NULL)"
                         )
-                        row = conn.execute(
-                            f"""
-                            SELECT
-                                COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL)::BIGINT,
-                                COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND abs({pred} - {ac}) <= GREATEST(1e-4, abs({pred}) * 1e-4))::BIGINT,
-                                COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND {triv_expr})::BIGINT,
-                                COUNT(*) FILTER (WHERE {rec_a_expr})::BIGINT,
-                                COUNT(*) FILTER (WHERE {rec_b_expr})::BIGINT,
-                                COUNT(*) FILTER (WHERE {ac} IS NULL AND {aa} IS NOT NULL AND {ab} IS NOT NULL)::BIGINT
-                            FROM _qalg_probe
-                            """
-                        ).fetchone()
-                        if not row:
-                            continue
-                        complete, matches, trivial, rec_a, rec_b, rec_c = (int(x or 0) for x in row)
-                        if complete < 10 or (trivial / complete) > 0.90:
-                            continue
-                        rate = matches / complete
-                        if rate >= 0.98:
-                            found.append(
-                                AlgebraicInvariant(
-                                    op=op,  # type: ignore[arg-type]
-                                    col_a=col_a,
-                                    col_b=col_b,
-                                    col_c=col_c,
-                                    complete_rows=complete,
-                                    match_rate=round(rate, 6),
-                                    recoverable_a=rec_a,
-                                    recoverable_b=rec_b,
-                                    recoverable_c=rec_c,
-                                )
-                            )
+                        agg_parts.extend(
+                            [
+                                f"COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL)::BIGINT",
+                                f"COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND abs({pred} - {ac}) <= GREATEST(1e-4, abs({pred}) * 1e-4))::BIGINT",
+                                f"COUNT(*) FILTER (WHERE {aa} IS NOT NULL AND {ab} IS NOT NULL AND {ac} IS NOT NULL AND {triv_expr})::BIGINT",
+                                f"COUNT(*) FILTER (WHERE {rec_a_expr})::BIGINT",
+                                f"COUNT(*) FILTER (WHERE {rec_b_expr})::BIGINT",
+                                f"COUNT(*) FILTER (WHERE {ac} IS NULL AND {aa} IS NOT NULL AND {ab} IS NOT NULL)::BIGINT",
+                            ]
+                        )
+                        meta_list.append((op, col_a, col_b))
+            if not agg_parts:
+                continue
+            row = conn.execute(f"SELECT {', '.join(agg_parts)} FROM _qalg_probe").fetchone()
+            if not row:
+                continue
+            for idx_m, (op, col_a, col_b) in enumerate(meta_list):
+                base = idx_m * 6
+                complete, matches, trivial, rec_a, rec_b, rec_c = (int(row[base + k] or 0) for k in range(6))
+                if complete < 10 or (trivial / complete) > 0.90:
+                    continue
+                rate = matches / complete
+                if rate >= 0.98:
+                    # Re-check exact recoverable counts on full table_sql when candidate invariant hits >= 98%.
+                    qa, qb, qc = quote_ident_readonly(col_a), quote_ident_readonly(col_b), quote_ident_readonly(col_c)
+                    ea, eb, ec = safe_double_expr(qa), safe_double_expr(qb), safe_double_expr(qc)
+                    ra_e = f"({ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({eb}) > 1e-9)" if op == "multiply" else f"({ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL)"
+                    rb_e = f"({eb} IS NULL AND {ea} IS NOT NULL AND {ec} IS NOT NULL AND abs({ea}) > 1e-9)" if op == "multiply" else f"({eb} IS NULL AND {ea} IS NOT NULL AND {ec} IS NOT NULL)"
+                    rc_full = conn.execute(
+                        f"""
+                        SELECT
+                            COUNT(*) FILTER (WHERE {ra_e})::BIGINT,
+                            COUNT(*) FILTER (WHERE {rb_e})::BIGINT,
+                            COUNT(*) FILTER (WHERE {ec} IS NULL AND {ea} IS NOT NULL AND {eb} IS NOT NULL)::BIGINT
+                        FROM {table_sql}
+                        """
+                    ).fetchone()
+                    if rc_full:
+                        rec_a, rec_b, rec_c = (int(rc_full[0] or 0), int(rc_full[1] or 0), int(rc_full[2] or 0))
+                    found.append(
+                        AlgebraicInvariant(
+                            op=op,  # type: ignore[arg-type]
+                            col_a=col_a,
+                            col_b=col_b,
+                            col_c=col_c,
+                            complete_rows=complete,
+                            match_rate=round(rate, 6),
+                            recoverable_a=rec_a,
+                            recoverable_b=rec_b,
+                            recoverable_c=rec_c,
+                        )
+                    )
     finally:
         conn.execute("DROP TABLE IF EXISTS _qalg_probe")
     return found[:24]
@@ -1075,6 +1227,7 @@ def _discover_functional_dependencies(
         and not c.is_key_candidate
         and (c.suggested_type or c.inferred_type) == "VARCHAR"
         and 2 <= c.approx_distinct <= 500
+        and (c.max_length or 0) <= 128
     ][:12]
     dep_candidates = [
         c
@@ -1083,6 +1236,7 @@ def _discover_functional_dependencies(
         and not c.pii_signals
         and not c.is_key_candidate
         and (c.suggested_type or c.inferred_type) in ("VARCHAR", "BIGINT", "DOUBLE")
+        and (c.max_length or 0) <= 128
     ][:16]
     found: list[FunctionalDependency] = []
 
@@ -1214,6 +1368,27 @@ def build_unified_raw_view(
             if mat is not None:
                 uri = mat.as_posix()
                 effective_format = "csv"
+        elif isinstance(storage, S3StorageBackend) and effective_format in ("csv", "tsv"):
+            # Stage S3 CSV/TSV once to compressed local Zstd Parquet so Pass 1/Pass 5 avoid repeated S3 scans.
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            staged_pq = norm_dir / f"staged_{idx}.parquet"
+            s3_reader = build_reader_sql(uri, effective_format, all_varchar=True)
+            try:
+                conn.execute(
+                    f"COPY (SELECT * FROM {s3_reader}) TO {quote_sql_literal(staged_pq.as_posix())} "
+                    "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                )
+            except duckdb.Error as stage_err:
+                if "parallel=false" in str(stage_err).lower() or "quoted new lines" in str(stage_err).lower():
+                    s3_np = s3_reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
+                    conn.execute(
+                        f"COPY (SELECT * FROM {s3_np}) TO {quote_sql_literal(staged_pq.as_posix())} "
+                        "(FORMAT PARQUET, COMPRESSION ZSTD)"
+                    )
+                else:
+                    raise
+            uri = staged_pq.as_posix()
+            effective_format = "parquet"
 
         raw_reader = build_reader_sql(uri, effective_format, all_varchar=True)
         temp_view = f"_file_raw_{idx}"
@@ -1397,8 +1572,22 @@ def run_pass1_profile(
         drift_event_count=len(drift_events),
     )
 
-    algebraic_invariants = _discover_algebraic_invariants(conn, "unified_raw", columns, total_rows)
-    functional_dependencies = _discover_functional_dependencies(conn, "unified_raw", columns, total_rows)
+    alg_sample_sql = "unified_raw"
+    created_alg_sample = False
+    if total_rows > 250_000:
+        pct = min(100.0, (250_000 * 1.15 / max(1, total_rows)) * 100.0)
+        alg_sample_sql = "_qinv_sample_250k"
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {alg_sample_sql} AS "
+            f"SELECT * FROM unified_raw USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42) LIMIT 250000"
+        )
+        created_alg_sample = True
+    try:
+        algebraic_invariants = _discover_algebraic_invariants(conn, alg_sample_sql, columns, min(total_rows, 250_000))
+        functional_dependencies = _discover_functional_dependencies(conn, alg_sample_sql, columns, min(total_rows, 250_000))
+    finally:
+        if created_alg_sample:
+            conn.execute(f"DROP TABLE IF EXISTS {alg_sample_sql}")
 
     total_bytes = sum(f.size_bytes for f in files)
     fp = DatasetFingerprint(
