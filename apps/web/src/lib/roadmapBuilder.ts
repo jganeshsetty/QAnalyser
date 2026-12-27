@@ -278,12 +278,47 @@ export function cleanGateDetail(raw: string): string {
           const [k, v] = pair.split("=");
           return k && v ? `${k.trim()} (${Number(v).toLocaleString("en-US")})` : pair;
         });
-      return `— ${items.slice(0, 5).join(", ")}${items.length > 5 ? "…" : ""}`;
+      return `- ${items.join(", ")}`;
     })
     .replace(/\(dates=\[([^\]]+)\];\s*other=none\)/gi, (_m, inner: string) => {
-      return `— blank dates in ${inner.replace(/'/g, "")}`;
+      return `- blank dates in ${inner.replace(/'/g, "")}`;
     })
-    .replace(/ZSTD=True/g, "Zstd compressed");
+    .replace(/ZSTD=True/g, "Zstd compressed")
+    .replace(/→/g, "->")
+    .replace(/≥/g, ">=")
+    .replace(/×/g, "x");
+}
+
+export function extractZipInnerFileCount(events: JobEvent[]): number | null {
+  for (const ev of events) {
+    const m = ev.message.match(/Verified ZIP .*?:\s*(\d+)\s+tabular file\(s\)/i);
+    if (m && m[1]) {
+      const n = Number.parseInt(m[1], 10);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+  }
+  return null;
+}
+
+export function partitionAppliedRulesByImpact(rules: AppliedRuleAudit[]): {
+  impactful: AppliedRuleAudit[];
+  zeroRow: AppliedRuleAudit[];
+  skipped: AppliedRuleAudit[];
+} {
+  const impactful: AppliedRuleAudit[] = [];
+  const zeroRow: AppliedRuleAudit[] = [];
+  const skipped: AppliedRuleAudit[] = [];
+  for (const r of rules) {
+    if (!r.applied) {
+      skipped.push(r);
+    } else if (r.rowsAffected > 0) {
+      impactful.push(r);
+    } else {
+      zeroRow.push(r);
+    }
+  }
+  impactful.sort((a, b) => b.rowsAffected - a.rowsAffected);
+  return { impactful, zeroRow, skipped };
 }
 
 export function partitionAndSortReceipts(receipts: RoadmapReceipt[]): {

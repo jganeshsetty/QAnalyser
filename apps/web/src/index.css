@@ -433,6 +433,28 @@ input[type="range"].qa-slider::-moz-range-thumb {
     page-break-inside: avoid;
   }
 
+  .print-page-break {
+    break-before: page;
+    page-break-before: always;
+  }
+
+  thead {
+    display: table-header-group;
+  }
+
+  tr {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  table th,
+  table td {
+    white-space: normal !important;
+    word-break: break-word;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+
   .print-only {
     display: block !important;
   }

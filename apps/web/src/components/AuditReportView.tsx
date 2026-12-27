@@ -23,10 +23,13 @@ import {
   truncateHash,
 } from "../lib/format";
 import {
+  buildPlainEnglishBullets,
   cleanGateDetail,
   extractUncompressedSavings,
+  extractZipInnerFileCount,
   humanizeGateName,
   partitionAndSortAppliedRules,
+  partitionAppliedRulesByImpact,
 } from "../lib/roadmapBuilder";
 import { cn } from "../lib/utils";
 import { PlainEnglishReport } from "./PlainEnglishReport";
@@ -240,6 +243,39 @@ export function AuditReportView({
     () => partitionAndSortAppliedRules(audit.appliedRules),
     [audit.appliedRules],
   );
+  const {
+    impactful: impactfulRules,
+    zeroRow: zeroRowRules,
+  } = React.useMemo(
+    () => partitionAppliedRulesByImpact(audit.appliedRules),
+    [audit.appliedRules],
+  );
+  const zipInnerFiles = React.useMemo(
+    () => extractZipInnerFileCount(events),
+    [events],
+  );
+  const plainBullets = React.useMemo(
+    () => buildPlainEnglishBullets(audit, uncompressed),
+    [audit, uncompressed],
+  );
+  const outlierCount = React.useMemo(
+    () =>
+      audit.appliedRules
+        .filter((r) => r.applied && r.op === "flag_outliers_iqr")
+        .reduce((acc, r) => acc + r.rowsAffected, 0),
+    [audit.appliedRules],
+  );
+  const hasClippedOutliers = React.useMemo(
+    () =>
+      audit.appliedRules.some(
+        (r) => r.applied && (r.op === "clip_outliers_iqr" || r.op === "filter_outlier_iqr"),
+      ),
+    [audit.appliedRules],
+  );
+  const retentionPct =
+    audit.metrics.rowsInput > 0
+      ? (audit.metrics.rowsOutput / audit.metrics.rowsInput) * 100
+      : 100;
   const visibleRules = showSkippedRules
     ? [...appliedRules, ...skippedRules]
     : appliedRules;
@@ -345,11 +381,12 @@ export function AuditReportView({
         )}
       </Card>
 
-      {/* 2. Plain-English Summary (Zero Duplicate KPI Ring) */}
-      <PlainEnglishReport
-        audit={audit}
-        uncompressed={uncompressed}
-      />
+      {/* Interactive screen-only views (hidden when printing so PDF has zero duplicates) */}
+      <div className="no-print space-y-6">
+        <PlainEnglishReport
+          audit={audit}
+          uncompressed={uncompressed}
+        />
 
       {/* 3. Collapsed Accordions for Heavy Secondary Audit Tables */}
       <div className="space-y-3">
@@ -600,155 +637,234 @@ export function AuditReportView({
           </Collapsible>
         </Card>
       </div>
+      </div>
 
-      {/* Print / PDF Complete Session Report (hidden on screen, shown only when printing/saving PDF) */}
-      <div className="print-only space-y-5 pt-4 border-t border-border text-ink">
-        {/* 1. Quality Checks */}
-        <div className="print-avoid-break space-y-2">
-          <h3 className="text-sm font-medium uppercase tracking-wider">
-            Quality Checks ({gatesPassed}/{audit.qualityGates.length} passed)
-          </h3>
-          <table className="w-full text-left text-[11px] border border-border">
-            <thead className="border-b border-border bg-surface-muted font-mono">
-              <tr>
-                <th className="px-3 py-1.5">Check</th>
-                <th className="px-2 py-1.5">Result</th>
-                <th className="px-2 py-1.5 text-right">After</th>
-                <th className="px-3 py-1.5">Details</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border">
-              {audit.qualityGates.map((g) => (
-                <tr key={`pr-g-${g.gateName}`}>
-                  <td className="px-3 py-1.5 font-medium">{humanizeGateName(g.gateName)}</td>
-                  <td className="px-2 py-1.5">{g.passed ? "Passed" : "Check"}</td>
-                  <td className="px-2 py-1.5 text-right font-mono">{g.afterValue}</td>
-                  <td className="px-3 py-1.5 text-ink-muted">{cleanGateDetail(g.detail)}</td>
-                </tr>
+      {/* Print / PDF Complete Linear 4-Page Report (shown ONLY in @media print, zero duplicates) */}
+      <div className="print-only space-y-5 text-ink">
+        {/* Page 1: Executive Summary & Plain-English Highlights */}
+        <div className="print-avoid-break space-y-4">
+          <div className="border-b border-border pb-3">
+            <h2 className="text-lg font-medium">{audit.datasetName} - Cleaning Summary Report</h2>
+            <p className="text-[10px] font-mono text-ink-muted">
+              Job ID: {audit.jobId} | Generated: {new Date(audit.generatedAt).toLocaleString()} | Input:{" "}
+              {zipInnerFiles && audit.metrics.filesInput === 1
+                ? `1 archive (${zipInnerFiles} data files)`
+                : `${formatCount(audit.metrics.filesInput)} file(s)`}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-4 gap-3 border border-border p-3 text-[11px]">
+            <div>
+              <p className="font-mono text-[9px] uppercase text-ink-muted">Quality Score</p>
+              <p className="font-medium text-sm">
+                {audit.metrics.qualityScoreBefore.toFixed(1)} -&gt; {audit.metrics.qualityScoreAfter.toFixed(1)} (
+                {audit.metrics.qualityDelta >= 0 ? "+" : ""}
+                {audit.metrics.qualityDelta.toFixed(1)} pts)
+              </p>
+            </div>
+            <div>
+              <p className="font-mono text-[9px] uppercase text-ink-muted">Rows Kept</p>
+              <p className="font-medium text-sm">
+                {retentionPct.toFixed(1)}% ({formatCount(audit.metrics.rowsOutput)} /{" "}
+                {formatCount(audit.metrics.rowsInput)})
+              </p>
+              <p className="text-[10px] text-ink-muted">
+                {formatCount(audit.metrics.rowsDeduplicated)} exact duplicates removed
+              </p>
+            </div>
+            <div>
+              <p className="font-mono text-[9px] uppercase text-ink-muted">Space Saved</p>
+              <p className="font-medium text-sm">
+                {uncompressed
+                  ? `~${uncompressed.ratioVsRaw.toFixed(1)}x smaller (vs. raw)`
+                  : `${audit.metrics.compressionRatio.toFixed(2)}x smaller`}
+              </p>
+              <p className="text-[10px] text-ink-muted">
+                {formatBytes(audit.metrics.bytesOutputParquet)} Parquet ({audit.metrics.compressionRatio.toFixed(2)}x vs. upload)
+              </p>
+            </div>
+            <div>
+              <p className="font-mono text-[9px] uppercase text-ink-muted">Private Fields &amp; Outliers</p>
+              <p className="font-medium text-sm">
+                {formatCount(audit.metrics.piiValuesMasked)} PII masked
+              </p>
+              <p className="text-[10px] text-ink-muted">
+                {formatCount(outlierCount)} outliers {hasClippedOutliers ? "clipped" : "flagged only (not clipped)"}
+              </p>
+            </div>
+          </div>
+
+          <div className="space-y-1.5">
+            <h3 className="text-xs font-medium uppercase tracking-wider">What Happened to Your Data</h3>
+            <ul className="border border-border divide-y divide-border text-[11px]">
+              {plainBullets.map((b) => (
+                <li key={`pr-b-${b.id}`} className="px-3 py-2">
+                  <span className="font-mono uppercase text-[10px] mr-2">[{b.category}]</span>
+                  <span>{b.text.replace(/→/g, "->").replace(/×/g, "x")}</span>
+                </li>
               ))}
-            </tbody>
-          </table>
-        </div>
-
-        {/* 2. Cleaning Rules Applied (deduplicated: changed rows first, capped at 20) */}
-        {appliedRules.length > 0 && (
-          <div className="print-avoid-break space-y-2">
-            <h3 className="text-sm font-medium uppercase tracking-wider">
-              Cleaning Rules Applied ({formatCount(appliedRules.length)} applied
-              {skippedRules.length > 0 ? `, ${formatCount(skippedRules.length)} skipped` : ""})
-            </h3>
-            <table className="w-full text-left text-[11px] border border-border">
-              <thead className="border-b border-border bg-surface-muted font-mono">
-                <tr>
-                  <th className="px-3 py-1.5">Action</th>
-                  <th className="px-2 py-1.5">Column</th>
-                  <th className="px-2 py-1.5 text-right">Rows</th>
-                  <th className="px-3 py-1.5">Summary</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {appliedRules.slice(0, 20).map((r) => (
-                  <tr key={`pr-r-${r.ruleId}`}>
-                    <td className="px-3 py-1.5 font-mono">{r.op}</td>
-                    <td className="px-2 py-1.5 font-mono">{r.column ?? "All"}</td>
-                    <td className="px-2 py-1.5 text-right font-mono">{formatCount(r.rowsAffected)}</td>
-                    <td className="px-3 py-1.5 text-ink-muted">{r.rationale}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {appliedRules.length > 20 && (
-              <p className="text-[10px] text-ink-muted">
-                + {formatCount(appliedRules.length - 20)} additional routine cleaning rules applied.
-              </p>
-            )}
-          </div>
-        )}
-
-        {/* 3. Column Check & Changes (capped at 35 most-relevant columns) */}
-        {audit.columnDiffs && audit.columnDiffs.length > 0 && (
-          <div className="print-avoid-break space-y-2">
-            <h3 className="text-sm font-medium uppercase tracking-wider">
-              Column Check ({formatCount(audit.columnDiffs.length)} columns)
-            </h3>
-            <table className="w-full text-left text-[11px] border border-border">
-              <thead className="border-b border-border bg-surface-muted font-mono">
-                <tr>
-                  <th className="px-3 py-1.5">Column</th>
-                  <th className="px-2 py-1.5">Type</th>
-                  <th className="px-2 py-1.5 text-right">Empty (Before → After)</th>
-                  <th className="px-3 py-1.5">Errors Cleaned</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {audit.columnDiffs.slice(0, 35).map((d) => (
-                  <tr key={`pr-c-${d.column}`}>
-                    <td className="px-3 py-1.5 font-mono">{d.column}</td>
-                    <td className="px-2 py-1.5 font-mono">
-                      {d.typeBefore === d.typeAfter ? d.typeAfter : `${d.typeBefore} → ${d.typeAfter}`}
-                    </td>
-                    <td className="px-2 py-1.5 text-right font-mono">
-                      {formatCount(d.nullsBefore)} → {formatCount(d.nullsAfter)}
-                    </td>
-                    <td className="px-3 py-1.5 font-mono">
-                      {d.disguisedNullsBefore > 0
-                        ? `${formatCount(d.disguisedNullsBefore)} → ${formatCount(d.disguisedNullsAfter)}`
-                        : "—"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {audit.columnDiffs.length > 35 && (
-              <p className="text-[10px] text-ink-muted">
-                Showing top 35 of {formatCount(audit.columnDiffs.length)} columns. See audit-report.json for full schema.
-              </p>
-            )}
-          </div>
-        )}
-
-        {/* 4. Key Activity Highlights (deduplicated, max 12 milestones) */}
-        {events.length > 0 && (
-          <div className="print-avoid-break space-y-1.5">
-            <h3 className="text-sm font-medium uppercase tracking-wider">
-              Activity Highlights ({formatCount(events.length)} total events)
-            </h3>
-            <ul className="border border-border divide-y divide-border text-[10px]">
-              {events
-                .filter(
-                  (ev, idx, arr) =>
-                    idx === 0 ||
-                    idx === arr.length - 1 ||
-                    ev.stage !== arr[idx - 1]?.stage ||
-                    ev.level !== "info",
-                )
-                .slice(0, 12)
-                .map((ev) => (
-                  <li key={`pr-ev-${ev.id}`} className="flex gap-2 px-3 py-1">
-                    <span className="font-mono uppercase shrink-0">[{ev.stage}]</span>
-                    <span>{ev.message}</span>
-                  </li>
-                ))}
             </ul>
           </div>
-        )}
+        </div>
 
-        {/* 5. Files & Verification Checksums */}
-        <div className="print-avoid-break space-y-1.5">
-          <h3 className="text-sm font-medium uppercase tracking-wider">
-            Output Files &amp; SHA-256 Verification
-          </h3>
-          <div className="border border-border px-3 py-2 text-[10px] font-mono space-y-1">
-            {audit.bundleFile && (
-              <p>
-                Bundle: {audit.bundleFile.fileName} ({formatBytes(audit.bundleFile.sizeBytes)})
-              </p>
+        {/* Page 2: Quality Checks + Column Check */}
+        <div className="print-page-break space-y-5">
+          <div className="space-y-2">
+            <h3 className="text-xs font-medium uppercase tracking-wider">
+              Quality Checks ({gatesPassed}/{audit.qualityGates.length} passed)
+            </h3>
+            <table className="w-full text-left text-[10px] border border-border">
+              <thead className="border-b border-border bg-surface-muted font-mono">
+                <tr>
+                  <th className="px-2.5 py-1.5">Check</th>
+                  <th className="px-2 py-1.5">Result</th>
+                  <th className="px-2 py-1.5 text-right">After</th>
+                  <th className="px-2.5 py-1.5">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {audit.qualityGates.map((g) => (
+                  <tr key={`pr-g-${g.gateName}`}>
+                    <td className="px-2.5 py-1.5 font-medium">{humanizeGateName(g.gateName)}</td>
+                    <td className="px-2 py-1.5 font-mono">{g.passed ? "PASS" : "FAIL"}</td>
+                    <td className="px-2 py-1.5 text-right font-mono">{g.afterValue}</td>
+                    <td className="px-2.5 py-1.5 text-ink-muted">{cleanGateDetail(g.detail)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {audit.columnDiffs && audit.columnDiffs.length > 0 && (
+            <div className="space-y-2">
+              <h3 className="text-xs font-medium uppercase tracking-wider">
+                Column Check ({formatCount(audit.columnDiffs.length)} columns)
+              </h3>
+              <table className="w-full text-left text-[10px] border border-border">
+                <thead className="border-b border-border bg-surface-muted font-mono">
+                  <tr>
+                    <th className="px-2.5 py-1.5">Column</th>
+                    <th className="px-2 py-1.5">Type</th>
+                    <th className="px-2 py-1.5 text-right">Empty (Before -&gt; After)</th>
+                    <th className="px-2 py-1.5 text-right">Errors Cleaned</th>
+                    <th className="px-2.5 py-1.5">Operations</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {audit.columnDiffs.map((d) => (
+                    <tr key={`pr-c-${d.column}`}>
+                      <td className="px-2.5 py-1.5 font-mono">{d.column}</td>
+                      <td className="px-2 py-1.5 font-mono">
+                        {d.typeBefore === d.typeAfter ? d.typeAfter : `${d.typeBefore} -> ${d.typeAfter}`}
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-mono">
+                        {formatCount(d.nullsBefore)} -&gt; {formatCount(d.nullsAfter)}
+                      </td>
+                      <td className="px-2 py-1.5 text-right font-mono">
+                        {d.disguisedNullsBefore > 0
+                          ? `${formatCount(d.disguisedNullsBefore)} -> ${formatCount(d.disguisedNullsAfter)}`
+                          : "0"}
+                      </td>
+                      <td className="px-2.5 py-1.5 font-mono text-ink-muted">
+                        {d.operations.length > 0 ? d.operations.join(", ") : "-"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* Page 3: Cleaning Rules Applied (only >0 rows in table; 0-row & skipped summarized cleanly) */}
+        <div className="print-page-break space-y-4">
+          <div className="space-y-2">
+            <h3 className="text-xs font-medium uppercase tracking-wider">
+              Cleaning Rules Applied ({formatCount(impactfulRules.length)} active)
+            </h3>
+            {impactfulRules.length > 0 ? (
+              <table className="w-full text-left text-[10px] border border-border">
+                <thead className="border-b border-border bg-surface-muted font-mono">
+                  <tr>
+                    <th className="px-2.5 py-1.5">Action</th>
+                    <th className="px-2 py-1.5">Column</th>
+                    <th className="px-2 py-1.5 text-right">Rows</th>
+                    <th className="px-2.5 py-1.5">Summary</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {impactfulRules.map((r) => (
+                    <tr key={`pr-r-${r.ruleId}`}>
+                      <td className="px-2.5 py-1.5 font-mono">{r.op}</td>
+                      <td className="px-2 py-1.5 font-mono">{r.column ?? "All"}</td>
+                      <td className="px-2 py-1.5 text-right font-mono">{formatCount(r.rowsAffected)}</td>
+                      <td className="px-2.5 py-1.5 text-ink-muted">
+                        {r.rationale.replace(/→/g, "->").replace(/≥/g, ">=").replace(/×/g, "x")}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : (
+              <p className="text-[11px] text-ink-muted">No row-modifying rules were needed.</p>
             )}
-            {lineageRows.map((row) => (
-              <p key={`pr-h-${row.label}`}>
-                {row.label}: {row.hash}
+            <p className="text-[10px] text-ink-muted">
+              Additional checks: {formatCount(zeroRowRules.length)} validation/lookup check(s) ran with 0 rows needing changes;{" "}
+              {formatCount(skippedRules.length)} optional/disabled rule(s) skipped.
+            </p>
+          </div>
+
+          {/* Page 4 / Bottom: Activity Timeline + Technical Details & SHA-256 Manifest */}
+          {events.length > 0 && (
+            <div className="print-avoid-break space-y-1.5 pt-2">
+              <h3 className="text-xs font-medium uppercase tracking-wider">
+                Activity Timeline Highlights ({formatCount(events.length)} events)
+              </h3>
+              <ul className="border border-border divide-y divide-border text-[10px]">
+                {events
+                  .filter(
+                    (ev, idx, arr) =>
+                      idx === 0 ||
+                      idx === arr.length - 1 ||
+                      ev.stage !== arr[idx - 1]?.stage ||
+                      ev.level !== "info",
+                  )
+                  .slice(0, 14)
+                  .map((ev) => (
+                    <li key={`pr-ev-${ev.id}`} className="flex gap-2 px-3 py-1">
+                      <span className="font-mono uppercase shrink-0">[{ev.stage}]</span>
+                      <span>{ev.message.replace(/→/g, "->").replace(/×/g, "x")}</span>
+                    </li>
+                  ))}
+              </ul>
+            </div>
+          )}
+
+          <div className="print-avoid-break space-y-1.5 pt-2">
+            <h3 className="text-xs font-medium uppercase tracking-wider">
+              Technical Details &amp; SHA-256 Verification Manifest
+            </h3>
+            <div className="border border-border px-3 py-2 text-[10px] font-mono space-y-1">
+              <p>
+                Engine: {audit.execution.engineVersion} | DuckDB {audit.execution.duckdbVersion} | Memory Limit:{" "}
+                {audit.execution.memoryLimit} | Duration: {formatDuration(audit.execution.durationMs)} | Raw rows sent to LLM:{" "}
+                {audit.execution.rawRowsSentToLlm}
               </p>
-            ))}
+              <p>
+                Storage: S3 {audit.storagePolicy.storageClass} | Auto-delete: 12h active purge ({audit.storagePolicy.autoDeleteHours}h failsafe)
+              </p>
+              {audit.bundleFile && (
+                <p>
+                  Output ZIP: {audit.bundleFile.fileName} ({formatBytes(audit.bundleFile.sizeBytes)}) | Files:{" "}
+                  {audit.bundleFile.includedFiles.join(", ")}
+                </p>
+              )}
+              {lineageRows.map((row) => (
+                <p key={`pr-h-${row.label}`}>
+                  {row.label}: {row.hash}
+                </p>
+              ))}
+            </div>
           </div>
         </div>
       </div>
