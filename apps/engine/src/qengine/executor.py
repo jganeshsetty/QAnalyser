@@ -1105,6 +1105,92 @@ def _fuse_nonblocking_block(
     return curr_rows, step_meta, spill_pq
 
 
+def _step_is_batch_scalar_impute(step: CompiledStep) -> bool:
+    return (
+        step.kind == "impute_dynamic"
+        and step.target_column is not None
+        and step.impute_strategy in ("median", "mean")
+        and not step.group_by
+    )
+
+
+def _fuse_global_numeric_imputes(
+    conn: duckdb.DuckDBPyConnection,
+    block: list[CompiledStep],
+    prev_table: str,
+    next_table: str,
+    prev_rows: int,
+    *,
+    spill_dir: Path | None = None,
+) -> tuple[int, list[tuple[CompiledStep, bool, str | None, int, int]], Path | None]:
+    """Compute scalar median/mean for consecutive global numeric imputes in 1 pass + 1 streaming write."""
+    cols = _table_columns(conn, prev_table)
+    agg_parts: list[str] = []
+    step_info: list[tuple[CompiledStep, str, str, bool]] = []
+    for step in block:
+        assert step.target_column is not None
+        qcol = quote_ident(step.target_column)
+        is_num = _column_is_numeric(conn, prev_table, step.target_column)
+        is_int = _column_is_integer(conn, prev_table, step.target_column)
+        num_expr = f"CAST({qcol} AS DOUBLE)" if is_num else safe_double_expr(qcol)
+        agg_sql = f"approx_quantile({num_expr}, 0.50)" if step.impute_strategy == "median" else f"AVG({num_expr})"
+        agg_parts.append(f"{agg_sql} FILTER (WHERE {num_expr} IS NOT NULL AND isfinite({num_expr}))")
+        agg_parts.append(f"COUNT(*) FILTER (WHERE {num_expr} IS NULL)::BIGINT")
+        step_info.append((step, qcol, num_expr, is_int))
+
+    agg_row = conn.execute(f"SELECT {', '.join(agg_parts)} FROM {prev_table}").fetchone()
+    assert agg_row is not None
+
+    expr_by_col: dict[str, str] = {}
+    params_by_col: dict[str, int | float] = {}
+    step_meta: list[tuple[CompiledStep, bool, str | None, int, int]] = []
+    for i, (step, qcol, num_expr, is_int) in enumerate(step_info):
+        raw_fill = agg_row[i * 2]
+        null_cnt = int(agg_row[i * 2 + 1] or 0)
+        fill_val = float(raw_fill) if raw_fill is not None and math.isfinite(float(raw_fill)) else None
+        if fill_val is None:
+            step_meta.append((step, False, f"No non-null numeric values available for {step.impute_strategy} imputation", 0, 0))
+            continue
+        assert step.target_column is not None
+        if is_int:
+            params_by_col[step.target_column] = int(round(fill_val))
+            expr_by_col[step.target_column] = f"(COALESCE({qcol}, CAST(? AS BIGINT)))"
+        else:
+            params_by_col[step.target_column] = fill_val
+            expr_by_col[step.target_column] = f"(COALESCE({num_expr}, ?))"
+        step_meta.append((step, True, None, null_cnt, 0))
+
+    select_list: list[str] = []
+    params: list[int | float] = []
+    for c in cols:
+        if c in expr_by_col:
+            select_list.append(f"{expr_by_col[c]} AS {quote_ident(c)}")
+            params.append(params_by_col[c])
+        else:
+            select_list.append(quote_raw_ident(c))
+
+    spill_pq: Path | None = None
+    if spill_dir is not None:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        spill_pq = spill_dir / f"{next_table}.parquet"
+        with single_thread_copy(conn):
+            conn.execute(
+                f"COPY (SELECT {', '.join(select_list)} FROM {prev_table}) "
+                f"TO {quote_sql_literal(spill_pq.as_posix())} "
+                "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')",
+                params,
+            )
+        conn.execute(
+            f"CREATE OR REPLACE TEMP VIEW {next_table} AS SELECT * FROM read_parquet({quote_sql_literal(spill_pq.as_posix())})"
+        )
+    else:
+        conn.execute(
+            f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}",
+            params,
+        )
+    return prev_rows, step_meta, spill_pq
+
+
 def _verify_quality_gates(
     conn: duckdb.DuckDBPyConnection,
     *,
@@ -1574,9 +1660,17 @@ def run_execute_job(
                     continue
 
                 if _step_is_fusible(step):
-                    # Fuse up to 16 consecutive non-blocking rules into ONE streaming CTE -> Zstd Parquet spill.
+                    # Fuse consecutive non-blocking rules (renames are free; cap non-rename transforms at 16).
                     fuse_start = idx
-                    while idx < total_steps and _step_is_fusible(plan.steps[idx]) and (idx - fuse_start) < 16:
+                    expr_count = 0
+                    while idx < total_steps and _step_is_fusible(plan.steps[idx]):
+                        is_rename = plan.steps[idx].kind == "rename_column"
+                        if not is_rename and expr_count >= 16:
+                            break
+                        if (idx - fuse_start) >= 64:
+                            break
+                        if not is_rename:
+                            expr_count += 1
                         idx += 1
                     block = plan.steps[fuse_start:idx]
                     next_table = f"_qstep_{fuse_start}"
@@ -1623,6 +1717,58 @@ def run_execute_job(
                     if progress_cb and total_steps > 0:
                         pct = 15 + int((idx / total_steps) * 50)
                         progress_cb(pct, "cleaning", f"Fused {len(block)} rule(s) in single streaming pass")
+                    continue
+
+                if _step_is_batch_scalar_impute(step):
+                    imp_start = idx
+                    seen_imp_cols: set[str] = set()
+                    while idx < total_steps and _step_is_batch_scalar_impute(plan.steps[idx]):
+                        col_name = plan.steps[idx].target_column
+                        assert col_name is not None
+                        if col_name in seen_imp_cols or (idx - imp_start) >= 32:
+                            break
+                        seen_imp_cols.add(col_name)
+                        idx += 1
+                    block = plan.steps[imp_start:idx]
+                    next_table = f"_qstep_{imp_start}"
+                    new_spill_pq = None
+                    if len(block) == 1:
+                        only = block[0]
+                        applied, skipped_reason, affected, next_rows, pii_delta, _ = _execute_step(
+                            conn, only, current_table, next_table, curr_rows
+                        )
+                        block_results = [(only, applied, skipped_reason, affected, pii_delta)]
+                    else:
+                        next_rows, block_results, new_spill_pq = _fuse_global_numeric_imputes(
+                            conn, block, current_table, next_table, curr_rows, spill_dir=session.temp_dir
+                        )
+                    for bstep, applied, skipped_reason, affected, pii_delta in block_results:
+                        pii_values_masked += pii_delta
+                        executed_steps.append((bstep, applied))
+                        if applied and bstep.target_column:
+                            ops_by_col.setdefault(bstep.target_column, []).append(bstep.rule.op)
+                        applied_audits.append(
+                            AppliedRuleAudit(
+                                rule_id=bstep.rule.id,
+                                op=bstep.rule.op,
+                                column=bstep.target_column,
+                                category=bstep.rule.category,
+                                rationale=bstep.rule.rationale,
+                                applied=applied,
+                                skipped_reason=skipped_reason,
+                                rows_affected=affected,
+                            )
+                        )
+                    if current_table.startswith("_qstep_"):
+                        _drop_temp_relation(conn, current_table)
+                        if prev_spill_pq is not None:
+                            prev_spill_pq.unlink(missing_ok=True)
+                    current_table = next_table
+                    prev_spill_pq = new_spill_pq
+                    curr_rows = next_rows
+                    if progress_cb and total_steps > 0:
+                        pct = 15 + int((idx / total_steps) * 50)
+                        progress_cb(pct, "cleaning", f"Batched {len(block)} numeric imputation rule(s) in 1 pass")
                     continue
 
                 next_table = f"_qstep_{idx}"

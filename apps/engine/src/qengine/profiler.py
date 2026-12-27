@@ -430,11 +430,26 @@ def _profile_column_pii(
     if "date_of_birth" in name_hints:
         checked_types.append("date_of_birth")
 
+    cheap_guards: dict[PiiType, str] = {
+        "email": f"(length({as_str}) >= 6 AND contains({as_str}, '@') AND contains({as_str}, '.'))",
+        "phone": (
+            f"(length({as_str}) >= 8 AND (contains({as_str}, '-') OR contains({as_str}, '+') "
+            f"OR contains({as_str}, '.') OR contains({as_str}, ' ')))"
+        ),
+        "ssn": f"(length({as_str}) >= 11 AND contains({as_str}, '-'))",
+        "credit_card": f"(length({as_str}) >= 15)",
+        "ip_address": f"(length({as_str}) >= 7 AND contains({as_str}, '.'))",
+        "date_of_birth": f"(length({as_str}) >= 8 AND (contains({as_str}, '-') OR contains({as_str}, '/')))",
+        "api_key": f"(length({as_str}) >= 15)",
+    }
+
     select_parts: list[str] = []
     params: list[str] = []
     for ptype in checked_types:
+        guard = cheap_guards[ptype]
         select_parts.append(
-            f"COUNT(*) FILTER (WHERE {qcol} IS NOT NULL AND regexp_matches({as_str}, ?))::BIGINT"
+            f"COUNT(*) FILTER (WHERE CASE WHEN {qcol} IS NOT NULL AND {guard} "
+            f"THEN regexp_matches({as_str}, ?) ELSE FALSE END)::BIGINT"
         )
         params.append(PII_PATTERNS[ptype])
 
@@ -475,6 +490,134 @@ def _profile_column_pii(
     return signals[:7]
 
 
+def _batch_numeric_stats_and_histograms(
+    conn: duckdb.DuckDBPyConnection,
+    table_sql: str,
+    col_specs: list[tuple[str, bool]],
+) -> dict[str, tuple[NumericStats | None, list[HistogramBin]]]:
+    """Compute quantiles, skew, IQR outliers, and 10-bin histograms for a batch in 2 scans total."""
+    if not col_specs:
+        return {}
+    cte_proj: list[str] = []
+    agg_exprs: list[str] = []
+    for idx, (col_name, is_typed_numeric) in enumerate(col_specs):
+        qcol = quote_ident_readonly(col_name)
+        num_expr = f"CAST({qcol} AS DOUBLE)" if is_typed_numeric else safe_double_expr(qcol)
+        alias = f"__v{idx}"
+        fin = f"({alias} IS NOT NULL AND isfinite({alias}))"
+        cte_proj.append(f"{num_expr} AS {alias}")
+        agg_exprs.extend(
+            [
+                f"COUNT(*) FILTER (WHERE {fin})::BIGINT",
+                f"MIN({alias}) FILTER (WHERE {fin})",
+                f"approx_quantile({alias}, [0.01, 0.25, 0.50, 0.75, 0.99]) FILTER (WHERE {fin})",
+                f"MAX({alias}) FILTER (WHERE {fin})",
+                f"AVG({alias}) FILTER (WHERE {fin})",
+                f"STDDEV_SAMP({alias}) FILTER (WHERE {fin})",
+                f"SKEWNESS({alias}) FILTER (WHERE {fin})",
+            ]
+        )
+
+    row1 = conn.execute(
+        f"WITH _qn AS (SELECT {', '.join(cte_proj)} FROM {table_sql}) SELECT {', '.join(agg_exprs)} FROM _qn"
+    ).fetchone()
+    if row1 is None:
+        return {col_name: (None, []) for col_name, _ in col_specs}
+
+    parsed: dict[str, tuple[int, float | None, float | None, float | None, float | None, float | None, float | None, float | None, float | None, float | None, float | None, int]] = {}
+    pass2_exprs: list[str] = []
+    pass2_params: list[float] = []
+    pass2_slices: dict[str, tuple[int | None, tuple[int, int] | None, int, float | None, float | None]] = {}
+    cursor = 0
+
+    for idx, (col_name, _is_typed) in enumerate(col_specs):
+        base = idx * 7
+        cnt = int(row1[base] or 0)
+        if cnt == 0:
+            continue
+        min_v = _finite_or_none(row1[base + 1])
+        qs = row1[base + 2] or [None, None, None, None, None]
+        p01, p25, p50, p75, p99 = (_finite_or_none(x) for x in qs)
+        max_v = _finite_or_none(row1[base + 3])
+        mean_v = _finite_or_none(row1[base + 4])
+        std_v = _finite_or_none(row1[base + 5])
+        skew_v = _finite_or_none(row1[base + 6])
+        parsed[col_name] = (cnt, min_v, p01, p25, p50, p75, p99, max_v, mean_v, std_v, skew_v, idx)
+
+        alias = f"__v{idx}"
+        fin = f"({alias} IS NOT NULL AND isfinite({alias}))"
+        iqr_pos: int | None = None
+        if cnt >= 4 and p25 is not None and p75 is not None and (p75 - p25) > 0:
+            iqr = p75 - p25
+            low = p25 - 1.5 * iqr
+            high = p75 + 1.5 * iqr
+            iqr_pos = cursor
+            pass2_exprs.append(f"COUNT(*) FILTER (WHERE {fin} AND ({alias} < ? OR {alias} > ?))::BIGINT")
+            pass2_params.extend([low, high])
+            cursor += 1
+
+        hist_span: tuple[int, int] | None = None
+        num_bins = 0
+        width: float | None = None
+        if cnt >= 2 and min_v is not None and max_v is not None and max_v > min_v:
+            num_bins = min(10, max(3, int(math.sqrt(cnt))))
+            width = (max_v - min_v) / num_bins
+            hist_span = (cursor, num_bins)
+            for b in range(num_bins):
+                pass2_exprs.append(
+                    f"COUNT(*) FILTER (WHERE {fin} AND LEAST({num_bins - 1}, GREATEST(0, CAST(floor(({alias} - ?) / ?) AS INTEGER))) = {b})::BIGINT"
+                )
+                pass2_params.extend([min_v, width])
+            cursor += num_bins
+
+        pass2_slices[col_name] = (iqr_pos, hist_span, num_bins, min_v, width)
+
+    row2: tuple[object, ...] | None = None
+    if pass2_exprs:
+        active_indices = [parsed[c][11] for c in parsed if c in pass2_slices]
+        cte2 = ", ".join(cte_proj[i] for i in active_indices)
+        row2 = conn.execute(
+            f"WITH _qn AS (SELECT {cte2} FROM {table_sql}) SELECT {', '.join(pass2_exprs)} FROM _qn",
+            pass2_params,
+        ).fetchone()
+
+    out: dict[str, tuple[NumericStats | None, list[HistogramBin]]] = {}
+    for col_name, _ in col_specs:
+        if col_name not in parsed:
+            out[col_name] = (None, [])
+            continue
+        cnt, min_v, p01, p25, p50, p75, p99, max_v, mean_v, std_v, skew_v, _ = parsed[col_name]
+        iqr_pos, hist_span, num_bins, h_min, h_width = pass2_slices[col_name]
+        outlier_count = int(row2[iqr_pos] or 0) if (row2 is not None and iqr_pos is not None) else 0
+        histogram_bins: list[HistogramBin] = []
+        if row2 is not None and hist_span is not None and h_min is not None and h_width is not None:
+            start_i, n_b = hist_span
+            for b_idx in range(n_b):
+                histogram_bins.append(
+                    HistogramBin(
+                        lower=round(h_min + b_idx * h_width, 4),
+                        upper=round(h_min + (b_idx + 1) * h_width, 4),
+                        count=int(row2[start_i + b_idx] or 0),
+                    )
+                )
+        stats = NumericStats(
+            min=min_v,
+            p01=p01,
+            p25=p25,
+            p50=p50,
+            p75=p75,
+            p99=p99,
+            max=max_v,
+            mean=mean_v,
+            stddev=std_v,
+            skewness=skew_v,
+            iqr_outlier_count=outlier_count,
+            iqr_outlier_rate=round(min(1.0, outlier_count / cnt), 6),
+        )
+        out[col_name] = (stats, histogram_bins)
+    return out
+
+
 def _compute_numeric_stats_and_histogram(
     conn: duckdb.DuckDBPyConnection,
     table_sql: str,
@@ -483,100 +626,7 @@ def _compute_numeric_stats_and_histogram(
     is_typed_numeric: bool,
 ) -> tuple[NumericStats | None, list[HistogramBin]]:
     """Compute out-of-core quantiles, skewness, IQR outliers, and 10 count-only histogram bins."""
-    qcol = quote_ident_readonly(col_name)
-    num_expr = f"CAST({qcol} AS DOUBLE)" if is_typed_numeric else safe_double_expr(qcol)
-
-    row = conn.execute(
-        f"""
-        WITH vals AS (
-            SELECT {num_expr} AS v
-            FROM {table_sql}
-            WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
-        )
-        SELECT
-            COUNT(*)::BIGINT,
-            MIN(v),
-            approx_quantile(v, [0.01, 0.25, 0.50, 0.75, 0.99]),
-            MAX(v),
-            AVG(v),
-            STDDEV_SAMP(v),
-            SKEWNESS(v)
-        FROM vals
-        """
-    ).fetchone()
-    if row is None or int(row[0] or 0) == 0:
-        return None, []
-
-    cnt = int(row[0])
-    min_v = _finite_or_none(row[1])
-    qs = row[2] or [None, None, None, None, None]
-    p01, p25, p50, p75, p99 = (_finite_or_none(x) for x in qs)
-    max_v = _finite_or_none(row[3])
-    mean_v = _finite_or_none(row[4])
-    std_v = _finite_or_none(row[5])
-    skew_v = _finite_or_none(row[6])
-
-    outlier_count = 0
-    if cnt >= 4 and p25 is not None and p75 is not None and (p75 - p25) > 0:
-        iqr = p75 - p25
-        low = p25 - 1.5 * iqr
-        high = p75 + 1.5 * iqr
-        out_row = conn.execute(
-            f"""
-            SELECT COUNT(*)::BIGINT
-            FROM {table_sql}
-            WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
-              AND ({num_expr} < ? OR {num_expr} > ?)
-            """,
-            [low, high],
-        ).fetchone()
-        outlier_count = int(out_row[0] or 0) if out_row else 0
-
-    histogram_bins: list[HistogramBin] = []
-    if cnt >= 2 and min_v is not None and max_v is not None and max_v > min_v:
-        num_bins = min(10, max(3, int(math.sqrt(cnt))))
-        width = (max_v - min_v) / num_bins
-        bin_rows = conn.execute(
-            f"""
-            WITH vals AS (
-                SELECT {num_expr} AS v
-                FROM {table_sql}
-                WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})
-            )
-            SELECT
-                LEAST({num_bins - 1}, GREATEST(0, CAST(floor((v - ?) / ?) AS INTEGER))) AS b,
-                COUNT(*)::BIGINT AS c
-            FROM vals
-            GROUP BY 1
-            ORDER BY 1
-            """,
-            [min_v, width],
-        ).fetchall()
-        counts_by_bin = {int(r[0]): int(r[1]) for r in bin_rows}
-        for idx in range(num_bins):
-            histogram_bins.append(
-                HistogramBin(
-                    lower=round(min_v + idx * width, 4),
-                    upper=round(min_v + (idx + 1) * width, 4),
-                    count=counts_by_bin.get(idx, 0),
-                )
-            )
-
-    stats = NumericStats(
-        min=min_v,
-        p01=p01,
-        p25=p25,
-        p50=p50,
-        p75=p75,
-        p99=p99,
-        max=max_v,
-        mean=mean_v,
-        stddev=std_v,
-        skewness=skew_v,
-        iqr_outlier_count=outlier_count,
-        iqr_outlier_rate=round(min(1.0, outlier_count / cnt), 6),
-    )
-    return stats, histogram_bins
+    return _batch_numeric_stats_and_histograms(conn, table_sql, [(col_name, is_typed_numeric)])[col_name]
 
 
 def _count_domain_invalids(
@@ -745,22 +795,22 @@ def profile_unified_table(
 
                 valid_pred = f"({tr_a} IS NOT NULL AND {tr_a} <> '' AND NOT (length({lo_a}) <= {max_disg_len} AND {lo_a} IN ({quoted_disg_list})))"
                 short_date_guard = f"length({tr_a}) BETWEEN 6 AND 40"
-                date_coalesce = _build_date_coalesce(tr_a, DATE_PATTERNS)
-                ts_coalesce = _build_date_coalesce(tr_a, TIMESTAMP_PATTERNS)
-                key_coll_expr = f"lower(regexp_replace({tr_a}, '[^A-Za-z0-9]+', '', 'g'))"
-                # Lightweight numeric checks reusing pre-trimmed __t{bi} (no repeated regexp_replace!).
+                date_coalesce = f"CASE WHEN {short_date_guard} THEN {_build_date_coalesce(tr_a, DATE_PATTERNS)} ELSE NULL END"
+                ts_coalesce = f"CASE WHEN {short_date_guard} THEN {_build_date_coalesce(tr_a, TIMESTAMP_PATTERNS)} ELSE NULL END"
+                key_coll_expr = f"CASE WHEN length({tr_a}) <= 128 THEN lower(regexp_replace({tr_a}, '[^A-Za-z0-9]+', '', 'g')) ELSE NULL END"
+                # Lightweight numeric checks reusing pre-trimmed __t{bi} with CASE WHEN length guard (avoids RE2 on prose).
                 dbl_strip = (
                     f"CASE WHEN left({tr_a}, 1) = '(' AND right({tr_a}, 1) = ')' "
                     f"THEN concat('-', regexp_replace(substring({tr_a}, 2, length({tr_a}) - 2), '[\\$€£₹,%\\s]', '', 'g')) "
                     f"ELSE regexp_replace({tr_a}, '[\\$€£₹,%\\s]', '', 'g') END"
                 )
-                dbl_parsed = f"TRY_CAST(CASE WHEN regexp_matches({tr_a}, '{NUMERIC_CLEAN_REGEX}') THEN {dbl_strip} ELSE NULL END AS DOUBLE)"
+                dbl_parsed = f"CASE WHEN length({tr_a}) <= 40 THEN TRY_CAST(CASE WHEN regexp_matches({tr_a}, '{NUMERIC_CLEAN_REGEX}') THEN {dbl_strip} ELSE NULL END AS DOUBLE) ELSE NULL END"
                 bi_strip = (
                     f"CASE WHEN left({tr_a}, 1) = '(' AND right({tr_a}, 1) = ')' "
                     f"THEN concat('-', regexp_replace(regexp_replace(substring({tr_a}, 2, length({tr_a}) - 2), ',', '', 'g'), '\\.0+$', '')) "
                     f"ELSE regexp_replace(regexp_replace({tr_a}, ',', '', 'g'), '\\.0+$', '') END"
                 )
-                bi_parsed = f"TRY_CAST(CASE WHEN regexp_matches({tr_a}, '{BIGINT_CLEAN_REGEX}') THEN {bi_strip} ELSE NULL END AS BIGINT)"
+                bi_parsed = f"CASE WHEN length({tr_a}) <= 40 THEN TRY_CAST(CASE WHEN regexp_matches({tr_a}, '{BIGINT_CLEAN_REGEX}') THEN {bi_strip} ELSE NULL END AS BIGINT) ELSE NULL END"
 
                 if use_approx_distinct:
                     d_trim_sql = f"approx_count_distinct({tr_a}) FILTER (WHERE {valid_pred})::BIGINT"
@@ -806,16 +856,13 @@ def profile_unified_table(
             ).fetchone()
             assert batch_row is not None
 
+            # Precompute numeric stats/histograms for ALL numeric columns in this 8-col batch in 2 scans total.
+            numeric_specs: list[tuple[str, bool]] = []
+            batch_parsed: list[tuple[str, str, str, str, str, int, int, int, int, int, int, int | None, int | None, int, int, int, int, int, list[DisguisedNullCount], int, str, str | None]] = []
             for col, start_i, width in col_slices:
                 stats_row = batch_row[start_i : start_i + width]
-                qcol = quote_ident_readonly(col)
-                trimmed = normalized_text_expr(qcol)
-                lower_trimmed = f"lower({trimmed})"
-                valid_pred = _non_disguised_predicate(trimmed)
                 native_type = native_types.get(col, "VARCHAR")
                 is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
-                is_typed_date = native_type in ("DATE", "TIMESTAMP")
-
                 null_raw = int(stats_row[0] or 0)
                 null_count = int(round(null_raw * sample_scale)) if is_sampled else null_raw
                 approx_distinct = int(stats_row[1] or 0)
@@ -861,6 +908,71 @@ def profile_unified_table(
                         ts_hits=ts_hits,
                     )
 
+                if is_typed_numeric or suggested_type in ("BIGINT", "DOUBLE") or (
+                    not is_sensitive_identifier_column(col)
+                    and valid_count >= 4
+                    and double_hits / max(1, valid_count) >= 0.80
+                ):
+                    numeric_specs.append((col, is_typed_numeric))
+
+                qcol = quote_ident_readonly(col)
+                trimmed = normalized_text_expr(qcol)
+                batch_parsed.append(
+                    (
+                        col,
+                        native_type,
+                        trimmed,
+                        f"lower({trimmed})",
+                        _non_disguised_predicate(trimmed),
+                        null_count,
+                        approx_distinct,
+                        whitespace_issues,
+                        distinct_trimmed,
+                        distinct_lower,
+                        distinct_key_coll,
+                        min_len,
+                        max_len,
+                        valid_count,
+                        bool_hits,
+                        int_hits,
+                        double_hits,
+                        date_hits,
+                        disguised_items,
+                        disguised_total,
+                        col_inferred,
+                        suggested_type,
+                    )
+                )
+
+            batched_num_stats = _batch_numeric_stats_and_histograms(conn, sample_table_sql, numeric_specs)
+
+            for (
+                col,
+                native_type,
+                trimmed,
+                lower_trimmed,
+                valid_pred,
+                null_count,
+                approx_distinct,
+                whitespace_issues,
+                distinct_trimmed,
+                distinct_lower,
+                distinct_key_coll,
+                min_len,
+                max_len,
+                valid_count,
+                bool_hits,
+                int_hits,
+                double_hits,
+                date_hits,
+                disguised_items,
+                disguised_total,
+                col_inferred,
+                suggested_type,
+            ) in batch_parsed:
+                is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
+                is_typed_date = native_type in ("DATE", "TIMESTAMP")
+                del bool_hits, date_hits, trimmed
                 effective_type = suggested_type or col_inferred
                 # Skip regex PII scan on already-typed numeric/boolean/date columns (zero false positives, massive speedup).
                 pii_signals = (
@@ -877,20 +989,11 @@ def profile_unified_table(
                     pii_column_count += 1
                     total_pii_matches += sum(s.match_count for s in pii_signals)
 
-                numeric_stats: NumericStats | None = None
-                histogram_bins: list[HistogramBin] = []
-                if is_typed_numeric or suggested_type in ("BIGINT", "DOUBLE") or (
-                    not is_sensitive_identifier_column(col)
-                    and valid_count >= 4
-                    and double_hits / max(1, valid_count) >= 0.80
-                ):
-                    numeric_stats, histogram_bins = _compute_numeric_stats_and_histogram(
-                        conn, sample_table_sql, col, is_typed_numeric=is_typed_numeric
+                numeric_stats, histogram_bins = batched_num_stats.get(col, (None, []))
+                if is_sampled and numeric_stats is not None:
+                    numeric_stats = numeric_stats.model_copy(
+                        update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * sample_scale))}
                     )
-                    if is_sampled and numeric_stats is not None:
-                        numeric_stats = numeric_stats.model_copy(
-                            update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * sample_scale))}
-                        )
 
                 domain_invalid_count = 0
                 domain_constraint = detect_domain_constraint(col, effective_type)
@@ -1351,6 +1454,8 @@ def build_unified_raw_view(
 
     norm_dir = (temp_dir / "_qnorm_inputs") if temp_dir is not None else Path(tempfile.mkdtemp(prefix="qnorm_"))
 
+    col_raw_types: dict[str, set[str]] = {}
+    per_file_views: list[tuple[str, list[str], list[str]]] = []
     total_files = len(files)
     for idx, f in enumerate(files):
         effective_format = f.file_format
@@ -1435,18 +1540,16 @@ def build_unified_raw_view(
         else:
             file_types = {clean_cols[ci]: _normalize_duckdb_type(str(r[1])) for ci, r in enumerate(desc)}
 
+        raw_norm_map = {clean_cols[ci]: _normalize_duckdb_type(str(r[1])) for ci, r in enumerate(desc)}
         for col in clean_cols:
             col_presence[col] += 1
             norm_t = file_types.get(col, "VARCHAR")
             col_observed_types.setdefault(col, set()).add(norm_t)
+            col_raw_types.setdefault(col, set()).add(raw_norm_map.get(col, "VARCHAR"))
             col_type_files.setdefault(col, []).append(f.relative_path[:120])
 
         if raw_cols:
-            projected = ", ".join(
-                f"CAST({quote_ident_readonly(raw_c)} AS VARCHAR) AS {quote_ident_readonly(clean_c)}"
-                for raw_c, clean_c in zip(raw_cols, clean_cols)
-            )
-            union_selects.append(f"SELECT {projected} FROM {temp_view}")
+            per_file_views.append((temp_view, raw_cols, clean_cols))
 
         file_summaries.append(
             FileSummaryStats(
@@ -1464,6 +1567,20 @@ def build_unified_raw_view(
         if progress_cb and (idx == 0 or idx == total_files - 1 or (idx + 1) % max(1, total_files // 5) == 0):
             pct = 10 + int(((idx + 1) / max(1, total_files)) * 30)
             progress_cb(pct, "profiling", f"Inspected file {idx + 1}/{total_files}: {f.relative_path}")
+
+    # Preserve unanimous non-VARCHAR native types (e.g. Parquet DOUBLE/BOOLEAN/DATE/TIMESTAMP)
+    # so Pass 1/Pass 5 never cast already-typed numeric/boolean columns to VARCHAR and regex-scan them.
+    preserve_native = {
+        col for col, ts in col_raw_types.items() if len(ts) == 1 and next(iter(ts)) != "VARCHAR"
+    }
+    for t_view, r_cols, c_cols in per_file_views:
+        projected = ", ".join(
+            f"{quote_ident_readonly(raw_c)} AS {quote_ident_readonly(clean_c)}"
+            if clean_c in preserve_native
+            else f"CAST({quote_ident_readonly(raw_c)} AS VARCHAR) AS {quote_ident_readonly(clean_c)}"
+            for raw_c, clean_c in zip(r_cols, c_cols)
+        )
+        union_selects.append(f"SELECT {projected} FROM {t_view}")
 
     if not union_selects:
         raise ValueError("No readable columns found across input files")

@@ -43,7 +43,7 @@ from qengine.models import (
 )
 from qengine.planner_client import build_deterministic_recipe
 from qengine.profiler import run_pass1_profile
-from qengine.queue import EngineJobQueue, purge_job_spill_dirs
+from qengine.queue import EngineJobQueue, purge_job_spill_dirs, purge_stale_spill_artifacts
 from qengine.storage import (
     DuckDBSession,
     LocalStorageBackend,
@@ -342,8 +342,15 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         for row in expired_rows:
             files = store.list_job_files(row["id"])
             _purge_job_storage(row, files)
+            purge_job_spill_dirs(cfg.duckdb_temp_dir, row["id"])
             store.mark_job_expired(row["id"])
             count += 1
+        stale_removed = purge_stale_spill_artifacts(
+            cfg.duckdb_temp_dir,
+            max_age_seconds=max(1, int(cfg.max_object_expiry_hours)) * 3600,
+        )
+        if stale_removed:
+            logger.info("Purged %d stale DuckDB spill artifact(s) from disk.", stale_removed)
         return count
 
     async def _cleanup_loop() -> None:
@@ -358,6 +365,9 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        boot_removed = await asyncio.to_thread(purge_stale_spill_artifacts, cfg.duckdb_temp_dir)
+        if boot_removed:
+            logger.info("Startup sweep removed %d orphaned DuckDB spill artifact(s).", boot_removed)
         await job_queue.start()
         cleanup_task = asyncio.create_task(_cleanup_loop(), name="qengine-expiry-cleanup")
         try:

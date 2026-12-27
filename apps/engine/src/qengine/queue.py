@@ -55,6 +55,50 @@ def purge_job_spill_dirs(base_temp_dir: str | Path, job_id: str) -> int:
     return removed
 
 
+def purge_stale_spill_artifacts(
+    base_temp_dir: str | Path,
+    *,
+    max_age_seconds: float | None = None,
+) -> int:
+    """Remove orphaned DuckDB temp dirs (`qjob_*`, `qout_*`, `qnorm_*`) and `*.tmp` files.
+
+    When `max_age_seconds` is None (startup sweep with 0 active jobs), removes all matching artifacts.
+    """
+    base = Path(base_temp_dir)
+    if not base.exists():
+        return 0
+    now = time.time()
+    removed = 0
+    try:
+        for entry in list(base.iterdir()):
+            name = entry.name
+            is_spill_entry = (
+                name.startswith(("qjob_", "qout_", "qnorm_"))
+                or name.endswith(".tmp")
+                or ".tmp." in name
+            )
+            if not is_spill_entry:
+                continue
+            if max_age_seconds is not None:
+                try:
+                    age = now - entry.stat().st_mtime
+                except OSError:
+                    continue
+                if age < max_age_seconds:
+                    continue
+            try:
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed += 1
+            except OSError:
+                continue
+    except OSError:
+        logger.warning("Stale spill sweep failed under %s", base)
+    return removed
+
+
 class EngineJobQueue:
     """FIFO asyncio worker queue enforcing MAX_CONCURRENT_JOBS (default 1).
 

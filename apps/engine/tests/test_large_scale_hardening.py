@@ -267,3 +267,39 @@ def test_us_accidents_46col_500k_rows_under_256mb_duckdb_limit(tmp_path: Path) -
     finally:
         con.close()
     assert elapsed < 180.0
+
+
+def test_purge_stale_spill_artifacts(tmp_path: Path) -> None:
+    import os
+    from qengine.queue import purge_stale_spill_artifacts
+
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    old_dir = spill / "qjob_old_abc"
+    old_dir.mkdir()
+    (old_dir / "duckdb_temp.tmp").write_bytes(b"spill")
+    fresh_dir = spill / "qout_fresh_xyz"
+    fresh_dir.mkdir()
+    (fresh_dir / "part.parquet").write_bytes(b"pq")
+    stale_tmp = spill / "duckdb_temp_0.tmp"
+    stale_tmp.write_bytes(b"tmp")
+    unrelated = spill / "keep_me.txt"
+    unrelated.write_bytes(b"ok")
+
+    old_ts = time.time() - 24 * 3600
+    os.utime(old_dir, (old_ts, old_ts))
+    os.utime(stale_tmp, (old_ts, old_ts))
+
+    # Age-gated expiry sweep removes only stale spill entries, never fresh active ones or unrelated files.
+    removed = purge_stale_spill_artifacts(spill, max_age_seconds=12 * 3600)
+    assert removed == 2
+    assert not old_dir.exists()
+    assert not stale_tmp.exists()
+    assert fresh_dir.exists()
+    assert unrelated.exists()
+
+    # Startup sweep (max_age_seconds=None) removes remaining orphaned spill dirs.
+    removed_boot = purge_stale_spill_artifacts(spill)
+    assert removed_boot == 1
+    assert not fresh_dir.exists()
+    assert unrelated.exists()
