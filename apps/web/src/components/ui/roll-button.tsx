@@ -3,7 +3,7 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "../../lib/utils";
 
 const rollButtonVariants = cva(
-  "group/roll inline-flex items-center justify-center gap-2.5 whitespace-nowrap rounded-none border font-mono text-[11px] font-medium uppercase tracking-[0.11em] transition-[background-color,border-color,color,transform,box-shadow] duration-180 ease-out hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45 select-none shrink-0",
+  "group/roll inline-flex max-w-full items-center justify-center gap-2 sm:gap-2.5 whitespace-nowrap rounded-none border font-mono text-[11px] font-medium uppercase tracking-[0.09em] sm:tracking-[0.11em] transition-[background-color,border-color,color,transform,box-shadow] duration-180 ease-out hover:-translate-y-0.5 active:translate-y-0 active:scale-[0.985] disabled:pointer-events-none disabled:opacity-45 select-none shrink-0",
   {
     variants: {
       variant: {

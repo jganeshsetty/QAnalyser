@@ -12,13 +12,13 @@ export function HowItWorksSection({ onOpenWorkspace }: HowItWorksSectionProps) {
       id="how-it-works"
       className="scroll-mt-20 border-b border-border"
     >
-      <div className="mx-auto max-w-[1440px] px-4 py-16 sm:px-8 sm:py-24 lg:px-10">
-        <div className="grid gap-12 lg:grid-cols-[1.05fr_0.95fr] lg:items-start lg:gap-16">
+      <div className="mx-auto max-w-[1440px] px-4 py-12 sm:px-6 sm:py-20 lg:px-10 lg:py-24">
+        <div className="grid gap-10 sm:gap-12 lg:grid-cols-[1.05fr_0.95fr] lg:items-start lg:gap-16">
           {/* Left: Plain-English explanation of the entire project */}
-          <div className="space-y-8">
+          <div className="space-y-6 sm:space-y-8 min-w-0">
             <div className="space-y-3">
               <p className="qa-eyebrow">How it works</p>
-              <h2 className="text-[clamp(1.85rem,3.6vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
+              <h2 className="text-[clamp(1.6rem,4.5vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
                 Turn messy files into clean, ready-to-use data in 3 steps
               </h2>
               <p className="max-w-xl text-sm sm:text-base leading-relaxed text-ink-muted">
@@ -56,7 +56,7 @@ export function HowItWorksSection({ onOpenWorkspace }: HowItWorksSectionProps) {
           </div>
 
           {/* Right: Clean glassy pipeline checklist card */}
-          <div className="glass-surface p-6 sm:p-8 space-y-6 lg:sticky lg:top-24">
+          <div className="glass-surface p-5 sm:p-8 space-y-6 lg:sticky lg:top-24 min-w-0">
             <div className="flex items-center justify-between gap-3 border-b border-border pb-4">
               <div>
                 <p className="qa-eyebrow text-[10px]">What happens after upload</p>

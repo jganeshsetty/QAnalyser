@@ -294,7 +294,7 @@ export function UploadDropzone({
                         className="transition-colors hover:bg-surface-muted/40"
                       >
                         <td className="px-5 py-2.5 sm:px-6">
-                          <span className="block max-w-[360px] truncate font-mono text-xs text-ink">
+                                <span className="block max-w-[200px] sm:max-w-[360px] truncate font-mono text-xs text-ink">
                             {file.relativePath}
                           </span>
                         </td>

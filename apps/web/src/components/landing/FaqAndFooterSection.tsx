@@ -40,11 +40,11 @@ export function FaqAndFooterSection({
     <>
       {/* FAQ */}
       <section id="faq" className="scroll-mt-20 border-b border-border">
-        <div className="mx-auto max-w-[1440px] px-4 py-16 sm:px-8 sm:py-24 lg:px-10">
-          <div className="mb-10 flex flex-wrap items-end justify-between gap-4">
+        <div className="mx-auto max-w-[1440px] px-4 py-12 sm:px-6 sm:py-20 lg:px-10 lg:py-24">
+          <div className="mb-8 sm:mb-10 flex flex-wrap items-end justify-between gap-4">
             <div className="space-y-3">
               <p className="qa-eyebrow">FAQ</p>
-              <h2 className="text-[clamp(1.85rem,3.6vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
+              <h2 className="text-[clamp(1.6rem,4.5vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
                 Common questions, simple answers
               </h2>
             </div>
@@ -142,10 +142,10 @@ export function FaqAndFooterSection({
 
       {/* Pre-Footer Callout */}
       <section className="border-b border-border bg-surface">
-        <div className="mx-auto flex max-w-[1440px] flex-col items-start justify-between gap-8 px-4 py-14 sm:px-8 sm:py-20 lg:flex-row lg:items-end lg:px-10">
+        <div className="mx-auto flex max-w-[1440px] flex-col items-start justify-between gap-6 sm:gap-8 px-4 py-12 sm:px-6 sm:py-16 lg:flex-row lg:items-end lg:px-10 lg:py-20">
           <div className="max-w-2xl space-y-3">
             <p className="qa-eyebrow">Ready to try it?</p>
-            <h2 className="text-[clamp(1.9rem,4vw,3.2rem)] font-light leading-[1.06] tracking-[-0.035em] text-ink">
+            <h2 className="text-[clamp(1.65rem,4.5vw,3.2rem)] font-light leading-[1.06] tracking-[-0.035em] text-ink">
               Upload your file and get clean data in minutes.
             </h2>
           </div>
@@ -162,8 +162,8 @@ export function FaqAndFooterSection({
 
       {/* Streamlined Project-Only Footer */}
       <footer className="overflow-hidden bg-[var(--canvas-bg)]">
-        <div className="mx-auto max-w-[1440px] px-4 pt-12 sm:px-8 lg:px-10">
-          <div className="grid grid-cols-2 gap-8 pb-12 md:grid-cols-[1.4fr_1fr_1fr_1fr_1fr]">
+        <div className="mx-auto max-w-[1440px] px-4 pt-10 sm:px-6 sm:pt-12 lg:px-10">
+          <div className="grid grid-cols-2 gap-x-6 gap-y-8 pb-10 sm:pb-12 md:grid-cols-[1.4fr_1fr_1fr_1fr_1fr]">
             <div className="col-span-2 md:col-span-1 space-y-3">
               <BrandMark height={30} />
               <p className="max-w-xs text-xs leading-relaxed text-ink-muted">
@@ -246,9 +246,9 @@ export function FaqAndFooterSection({
         {/* Oversized clean brand wordmark */}
         <div
           aria-hidden="true"
-          className="w-full overflow-hidden border-t border-border pt-2 pb-1 select-none"
+          className="w-full overflow-hidden border-t border-border px-2 pt-2 pb-1.5 select-none"
         >
-          <p className="w-full text-center font-sans text-[clamp(3.6rem,18vw,18rem)] font-medium leading-[0.82] tracking-[-0.06em] text-ink">
+          <p className="w-full text-center font-sans text-[clamp(2.45rem,17.2vw,17.5rem)] font-medium leading-[0.86] tracking-[-0.06em] text-ink">
             QAnalysis
           </p>
         </div>

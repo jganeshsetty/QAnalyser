@@ -65,10 +65,10 @@ export function CostEstimatorSection({
 
   return (
     <section id="sizes" className="scroll-mt-20 border-b border-border">
-      <div className="mx-auto max-w-[1440px] px-4 py-16 sm:px-8 sm:py-24 lg:px-10">
-        <div className="mb-10 max-w-xl space-y-3">
+      <div className="mx-auto max-w-[1440px] px-4 py-12 sm:px-6 sm:py-20 lg:px-10 lg:py-24">
+        <div className="mb-8 sm:mb-10 max-w-xl space-y-3">
           <p className="qa-eyebrow">File size guide</p>
-          <h2 className="text-[clamp(1.85rem,3.6vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
+          <h2 className="text-[clamp(1.6rem,4.5vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
             From small spreadsheets to 100 GB folders
           </h2>
           <p className="text-sm sm:text-base text-ink-muted">
@@ -77,7 +77,7 @@ export function CostEstimatorSection({
         </div>
 
         {/* Interactive Size Slider */}
-        <div className="glass-surface mb-6 p-6 space-y-4">
+        <div className="glass-surface mb-6 p-4 sm:p-6 space-y-4">
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <label
               htmlFor="dataset-size-slider"

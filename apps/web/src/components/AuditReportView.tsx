@@ -394,7 +394,7 @@ export function AuditReportView({
                   className="flex flex-wrap items-center justify-between gap-2 py-2"
                 >
                   <div className="min-w-0">
-                    <span className="block truncate font-mono text-xs text-ink max-w-[360px]">
+                    <span className="block truncate font-mono text-xs text-ink max-w-full sm:max-w-[360px]">
                       {file.fileName}
                     </span>
                     <span className="text-[11px] text-ink-muted tabular-nums">

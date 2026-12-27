@@ -8,13 +8,12 @@ export interface DotWaveCanvasProps {
 }
 
 /**
- * Dramatic, smoothly rising 3D dot-matrix wave peak inspired by the Swarm AI hero.
- * Built with pure Canvas 2D perspective projection (0 KB extra deps):
- * - Sweeping mountain crest rises cleanly from bottom-left toward upper-right.
- * - Delicate contour lines connect crest ridges for true 3D surface depth.
- * - High-contrast white/silver dots on obsidian (#000000) in Dark mode,
- *   crisp charcoal/black dots on alabaster (#F6F6F4) in Light mode.
- * - Pauses when tab is hidden; renders one crisp static frame under reduced motion.
+ * Fully responsive 3D perspective dot-matrix wave peak (Canvas 2D, 0 KB deps).
+ * Adapts density, camera angle, spread, and peak placement smoothly across:
+ * - Portrait phones (320px–480px): frames rising peak cleanly above hero copy.
+ * - Landscape phones (short heights < 520px): tightens horizon so wave stays visible.
+ * - Tablets & laptops (768px–1440px): sweeping diagonal peak rising to upper-right.
+ * - Ultrawides (1920px+): full edge-to-edge spread with balanced dot scale.
  */
 export function DotWaveCanvas({ theme, className }: DotWaveCanvasProps) {
   const canvasRef = React.useRef<HTMLCanvasElement>(null);
@@ -60,26 +59,37 @@ export function DotWaveCanvas({ theme, className }: DotWaveCanvasProps) {
       p.x += (p.tx - p.x) * 0.055;
       p.y += (p.ty - p.y) * 0.055;
 
-      const isMobile = width < 640;
-      const cols = isMobile ? 44 : 78;
-      const rows = isMobile ? 30 : 48;
+      const aspect = width / Math.max(1, height);
+      const isPortrait = aspect < 0.85;
+      const isShort = height < 520;
+      const isPhone = width < 640;
+      const isUltrawide = width >= 1600;
 
-      const fov = isMobile ? 460 : 690;
+      // Adapt grid density & horizontal spread smoothly to viewport size.
+      const cols = isPhone ? 36 : isUltrawide ? 90 : width < 1024 ? 56 : 78;
+      const rows = isPhone ? 26 : isShort ? 26 : isUltrawide ? 50 : 44;
+
+      const worldSpanX = isPortrait
+        ? width * 2.15
+        : Math.max(1080, width * 0.92);
+      const fov = isPortrait
+        ? Math.max(320, width * 0.95)
+        : Math.min(920, Math.max(520, width * 0.52));
       const camZ = 440;
-      const camY = -105 + p.y * 34;
-      const horizonY = height * (isMobile ? 0.56 : 0.64);
-      const centerX = width * (isMobile ? 0.52 : 0.56) + p.x * 42;
+      const camY = isPortrait ? -82 : isShort ? -95 : -105 + p.y * 30;
+      const horizonY = height * (isPortrait ? 0.43 : isShort ? 0.58 : 0.62);
+      const centerX = width * (isPortrait ? 0.5 : 0.56) + p.x * (isPhone ? 18 : 42);
 
-      // Travelling swell factor so the peak visibly lifts, rolls, and rises smoothly.
+      // Peak height scales proportionally to screen height so it never clips on short screens.
+      const heightScale = Math.max(0.58, Math.min(1.22, height / 760));
       const liftPulse = 0.88 + Math.sin(tSec * 0.72) * 0.16;
 
-      // Store row screen coordinates to draw subtle contour lines across the crest.
       const projectedRowX = new Float32Array(cols);
       const projectedRowY = new Float32Array(cols);
       const projectedVisible = new Uint8Array(cols);
 
       for (let r = rows - 1; r >= 0; r--) {
-        const zNorm = r / (rows - 1); // 0 = nearest foreground, 1 = far ridge
+        const zNorm = r / (rows - 1);
         const worldZ = -195 + zNorm * 790;
         const depth = camZ + worldZ;
         if (depth <= 12) continue;
@@ -90,38 +100,41 @@ export function DotWaveCanvas({ theme, className }: DotWaveCanvasProps) {
 
         for (let c = 0; c < cols; c++) {
           const xNorm = c / (cols - 1) - 0.5;
-          const worldX = xNorm * 1120;
+          const worldX = xNorm * worldSpanX;
 
-          // Dramatic diagonal climbing slope rising from left foreground into a tall upper-right peak.
-          const diagonalSlope = (xNorm + 0.35) * 95 + (zNorm - 0.15) * 65;
+          const diagonalSlope = (xNorm + 0.35) * 90 + (zNorm - 0.15) * 60;
+          const peakX = isPortrait ? 0.06 : 0.19;
 
           const peak1 =
             Math.exp(
               -(
-                Math.pow((xNorm - 0.19) * 2.55, 2) +
-                Math.pow((zNorm - 0.42) * 2.4, 2)
+                Math.pow((xNorm - peakX) * 2.45, 2) +
+                Math.pow((zNorm - 0.42) * 2.35, 2)
               ),
             ) *
             285 *
+            heightScale *
             liftPulse;
 
           const peak2 =
             Math.exp(
               -(
-                Math.pow((xNorm + 0.18) * 3.1, 2) +
-                Math.pow((zNorm - 0.68) * 2.9, 2)
+                Math.pow((xNorm + 0.2) * 3.0, 2) +
+                Math.pow((zNorm - 0.68) * 2.8, 2)
               ),
             ) *
             155 *
+            heightScale *
             (0.92 + Math.cos(tSec * 0.55) * 0.12);
 
           const crestWave =
-            Math.sin(xNorm * 6.8 - tSec * 0.9 + zNorm * 3.6) * 32 +
-            Math.cos(zNorm * 8.4 - tSec * 0.62 - xNorm * 2.6) * 22;
+            (Math.sin(xNorm * 6.8 - tSec * 0.9 + zNorm * 3.6) * 30 +
+              Math.cos(zNorm * 8.4 - tSec * 0.62 - xNorm * 2.6) * 20) *
+            heightScale;
 
-          // Invert Y so higher elevation rises UP the screen.
-          const elevation = peak1 + peak2 + Math.max(0, diagonalSlope * 0.45) + crestWave;
-          const worldY = -elevation + 110;
+          const elevation =
+            peak1 + peak2 + Math.max(0, diagonalSlope * 0.42 * heightScale) + crestWave;
+          const worldY = -elevation + 108 * heightScale;
 
           const sx = centerX + worldX * scale;
           const sy = horizonY + (worldY - camY) * scale;
@@ -131,42 +144,42 @@ export function DotWaveCanvas({ theme, className }: DotWaveCanvasProps) {
           const inBounds = sx >= -16 && sx <= width + 16 && sy >= -16 && sy <= height + 16;
           projectedVisible[c] = inBounds ? 1 : 0;
 
-          if (c === 0) {
-            ctx.moveTo(sx, sy);
-          } else {
-            ctx.lineTo(sx, sy);
-          }
+          if (c === 0) ctx.moveTo(sx, sy);
+          else ctx.lineTo(sx, sy);
           if (inBounds) lineDrawn = true;
         }
 
-        // Faint hairline contour mesh threads along ridge lines.
         if (lineDrawn && r % 2 === 0) {
-          const ridgeLineAlpha = (isDark ? 0.11 : 0.09) * (1 - zNorm * 0.65);
+          const ridgeLineAlpha = (isDark ? 0.11 : 0.09) * (1 - zNorm * 0.62);
           ctx.strokeStyle = `rgba(${rgb}, ${ridgeLineAlpha.toFixed(3)})`;
-          ctx.lineWidth = 0.75;
+          ctx.lineWidth = isPhone ? 0.6 : 0.75;
           ctx.stroke();
         }
 
-        // Render crisp circular dots scaling cleanly with peak elevation and perspective.
         for (let c = 0; c < cols; c++) {
           if (!projectedVisible[c]) continue;
           const xNorm = c / (cols - 1) - 0.5;
           const sx = projectedRowX[c]!;
           const sy = projectedRowY[c]!;
 
-          // Height proxy from screen height relative to baseline.
-          const heightFactor = Math.max(0, Math.min(1, (horizonY + 120 - sy) / (height * 0.78)));
+          const heightFactor = Math.max(
+            0,
+            Math.min(1, (horizonY + 110 * heightScale - sy) / Math.max(180, height * 0.76)),
+          );
           const depthFade = 1 - Math.pow(zNorm, 1.45) * 0.62;
-          const edgeFade = Math.max(0.15, 1 - Math.abs(xNorm) * 1.15);
+          const edgeFade = Math.max(0.16, 1 - Math.abs(xNorm) * 1.15);
 
           const alpha = Math.max(
             isDark ? 0.1 : 0.16,
             Math.min(
               isDark ? 0.96 : 0.92,
-              (isDark ? 0.18 : 0.24) + Math.pow(heightFactor, 1.05) * (isDark ? 0.78 : 0.7),
-            ) * depthFade * edgeFade,
+              ((isDark ? 0.18 : 0.24) + Math.pow(heightFactor, 1.05) * (isDark ? 0.78 : 0.7)) *
+                depthFade *
+                edgeFade,
+            ),
           );
-          const radius = Math.max(0.85, (0.95 + heightFactor * 2.15) * scale * 1.15);
+          const baseRadius = isPhone ? 0.75 : 0.95;
+          const radius = Math.max(baseRadius, (baseRadius + heightFactor * (isPhone ? 1.5 : 2.15)) * scale * 1.12);
 
           ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
           ctx.beginPath();
@@ -175,26 +188,41 @@ export function DotWaveCanvas({ theme, className }: DotWaveCanvasProps) {
         }
       }
 
-      // Tight bottom-left readability gradient only behind hero text — keeps towering wave crisp.
-      const grad = ctx.createRadialGradient(
-        width * 0.12,
-        height * 0.86,
-        width * 0.02,
-        width * 0.18,
-        height * 0.82,
-        Math.max(width * 0.48, 360),
-      );
-      if (isDark) {
-        grad.addColorStop(0, "rgba(0, 0, 0, 0.94)");
-        grad.addColorStop(0.55, "rgba(0, 0, 0, 0.52)");
-        grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      // Soft bottom readability mask tailored for phones vs desktop so hero text stays AAA crisp.
+      if (isPortrait) {
+        const vGrad = ctx.createLinearGradient(0, height * 0.42, 0, height);
+        if (isDark) {
+          vGrad.addColorStop(0, "rgba(0, 0, 0, 0)");
+          vGrad.addColorStop(0.5, "rgba(0, 0, 0, 0.76)");
+          vGrad.addColorStop(1, "rgba(0, 0, 0, 0.96)");
+        } else {
+          vGrad.addColorStop(0, "rgba(245, 245, 242, 0)");
+          vGrad.addColorStop(0.5, "rgba(245, 245, 242, 0.8)");
+          vGrad.addColorStop(1, "rgba(245, 245, 242, 0.97)");
+        }
+        ctx.fillStyle = vGrad;
+        ctx.fillRect(0, height * 0.42, width, height * 0.58);
       } else {
-        grad.addColorStop(0, "rgba(245, 245, 242, 0.96)");
-        grad.addColorStop(0.55, "rgba(245, 245, 242, 0.6)");
-        grad.addColorStop(1, "rgba(245, 245, 242, 0)");
+        const grad = ctx.createRadialGradient(
+          width * 0.12,
+          height * 0.86,
+          width * 0.02,
+          width * 0.18,
+          height * 0.82,
+          Math.max(width * 0.48, 360),
+        );
+        if (isDark) {
+          grad.addColorStop(0, "rgba(0, 0, 0, 0.94)");
+          grad.addColorStop(0.55, "rgba(0, 0, 0, 0.52)");
+          grad.addColorStop(1, "rgba(0, 0, 0, 0)");
+        } else {
+          grad.addColorStop(0, "rgba(245, 245, 242, 0.96)");
+          grad.addColorStop(0.55, "rgba(245, 245, 242, 0.6)");
+          grad.addColorStop(1, "rgba(245, 245, 242, 0)");
+        }
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, width, height);
       }
-      ctx.fillStyle = grad;
-      ctx.fillRect(0, 0, width, height);
     };
 
     const tick = (now: number) => {

@@ -22,12 +22,12 @@ export function GuardrailsSection() {
 
   return (
     <section id="privacy" className="scroll-mt-20 border-b border-border">
-      <div className="mx-auto grid max-w-[1440px] gap-10 px-4 py-16 sm:px-8 sm:py-24 lg:grid-cols-[0.95fr_1.05fr] lg:gap-14 lg:px-10">
+      <div className="mx-auto grid max-w-[1440px] gap-8 sm:gap-10 px-4 py-12 sm:px-6 sm:py-20 lg:grid-cols-[0.95fr_1.05fr] lg:gap-14 lg:px-10 lg:py-24">
         {/* Left: 4 simple privacy promises */}
-        <div className="space-y-8">
+        <div className="space-y-6 sm:space-y-8 min-w-0">
           <div className="space-y-3">
             <p className="qa-eyebrow">Privacy &amp; Safety</p>
-            <h2 className="text-[clamp(1.85rem,3.6vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
+            <h2 className="text-[clamp(1.6rem,4.5vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
               Your data stays private and accurate
             </h2>
             <p className="text-sm sm:text-base text-ink-muted">
@@ -79,7 +79,7 @@ export function GuardrailsSection() {
         </div>
 
         {/* Right: Glassy YAML rules viewer */}
-        <div className="glass-surface self-center overflow-hidden">
+        <div className="glass-surface self-center overflow-hidden min-w-0">
           <div className="flex items-center justify-between gap-3 border-b border-border bg-canvas/70 px-4 py-3">
             <span className="font-mono text-[11px] text-ink">
               privacy-rules.yaml

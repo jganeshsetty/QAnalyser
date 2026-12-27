@@ -141,7 +141,7 @@ export function UploadQueue({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="truncate font-mono text-xs text-ink max-w-[360px]">
+                    <span className="truncate font-mono text-xs text-ink max-w-full sm:max-w-[360px]">
                       {item.relativePath}
                     </span>
                     {statusBadge(item.status)}

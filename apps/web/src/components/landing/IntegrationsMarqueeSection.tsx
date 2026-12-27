@@ -19,11 +19,11 @@ export function IntegrationsMarqueeSection({
       id="formats"
       className="scroll-mt-20 overflow-x-clip border-b border-border"
     >
-      <div className="mx-auto max-w-[1440px] px-4 py-16 sm:px-8 sm:py-24 lg:px-10">
-        <div className="mb-10 flex flex-wrap items-end justify-between gap-4">
+      <div className="mx-auto max-w-[1440px] px-4 py-12 sm:px-6 sm:py-20 lg:px-10 lg:py-24">
+        <div className="mb-8 sm:mb-10 flex flex-wrap items-end justify-between gap-4">
           <div className="max-w-xl space-y-3">
             <p className="qa-eyebrow">Supported files &amp; features</p>
-            <h2 className="text-[clamp(1.85rem,3.6vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
+            <h2 className="text-[clamp(1.6rem,4.5vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
               Works with the files you already use
             </h2>
             <p className="text-sm sm:text-base text-ink-muted">
@@ -84,15 +84,15 @@ export function IntegrationsMarqueeSection({
         </div>
 
         {/* Clean plain-English detail bar */}
-        <div className="mt-4 glass-surface flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-          <p className="text-sm leading-relaxed text-ink">
+        <div className="mt-4 glass-surface flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 px-4 sm:px-5 py-4">
+          <p className="text-sm leading-relaxed text-ink min-w-0 break-words">
             <span className="font-mono text-xs font-medium uppercase tracking-[0.08em]">
               {selected.label}
             </span>
             <span className="mx-2 text-ink-muted">—</span>
             <span className="text-ink-muted">{selected.description}</span>
           </p>
-          <RollButton variant="secondary" size="sm" onClick={onOpenWorkspace}>
+          <RollButton variant="secondary" size="sm" onClick={onOpenWorkspace} className="w-full sm:w-auto">
             Upload a File
           </RollButton>
         </div>

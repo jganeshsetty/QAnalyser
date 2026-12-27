@@ -346,7 +346,7 @@ export function PipelineTracker({
                         >
                           {ev.stage}
                         </Badge>
-                        <span className="font-sans text-xs text-ink break-words flex-1 min-w-[200px]">
+                        <span className="font-sans text-xs text-ink break-words flex-1 min-w-0">
                           {ev.message}
                         </span>
                       </li>

@@ -23,11 +23,11 @@ export function WhatItFixesSection({
       id="features"
       className="scroll-mt-20 border-b border-border"
     >
-      <div className="mx-auto max-w-[1440px] px-4 py-16 sm:px-8 sm:py-24 lg:px-10">
-        <div className="mb-10 flex flex-wrap items-end justify-between gap-4">
+      <div className="mx-auto max-w-[1440px] px-4 py-12 sm:px-6 sm:py-20 lg:px-10 lg:py-24">
+        <div className="mb-8 sm:mb-10 flex flex-wrap items-end justify-between gap-4">
           <div className="max-w-xl space-y-3">
             <p className="qa-eyebrow">What it fixes</p>
-            <h2 className="text-[clamp(1.85rem,3.6vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
+            <h2 className="text-[clamp(1.6rem,4.5vw,3.1rem)] font-light leading-[1.08] tracking-[-0.035em] text-ink">
               The four common problems QAnalysis cleans up
             </h2>
           </div>
@@ -93,7 +93,7 @@ export function WhatItFixesSection({
             <button
               type="button"
               onClick={() => setShowCleaned((v) => !v)}
-              className="inline-flex min-h-10 sm:min-h-8 items-center gap-2 border border-[var(--border-frame)] bg-canvas px-3.5 font-mono text-[11px] uppercase tracking-[0.08em] text-ink transition-colors hover:bg-ink hover:text-canvas"
+              className="inline-flex min-h-10 sm:min-h-8 w-full sm:w-auto justify-center items-center gap-2 border border-[var(--border-frame)] bg-canvas px-3.5 font-mono text-[11px] uppercase tracking-[0.08em] text-ink transition-colors hover:bg-ink hover:text-canvas"
             >
               {showCleaned ? (
                 <>
@@ -110,7 +110,7 @@ export function WhatItFixesSection({
           </div>
 
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[540px] text-left text-sm">
+            <table className="w-full min-w-[480px] text-left text-sm">
               <thead className="border-b border-border bg-surface-muted font-mono text-[10px] uppercase tracking-[0.08em] text-ink-muted">
                 <tr>
                   <th className="px-6 py-3">{selected.columns[0]}</th>

@@ -24,10 +24,10 @@ export interface LayoutProps {
 
 const LANDING_ANCHORS: ReadonlyArray<{ label: string; href: string }> = [
   { label: "How it works", href: "#how-it-works" },
-  { label: "What it fixes", href: "#features" },
+  { label: "Fixes", href: "#features" },
   { label: "Formats", href: "#formats" },
   { label: "Privacy", href: "#privacy" },
-  { label: "File sizes", href: "#sizes" },
+  { label: "Sizes", href: "#sizes" },
   { label: "FAQ", href: "#faq" },
 ];
 
@@ -138,21 +138,22 @@ export function Layout({
             className="flex min-h-11 sm:min-h-9 items-center pr-1 text-left transition-transform duration-150 hover:scale-[1.015] shrink-0"
             aria-label="QAnalysis home"
           >
-            <BrandMark height={30} className="hidden sm:block" />
-            <BrandMark height={25} className="sm:hidden" />
+            <BrandMark height={30} className="hidden lg:block" />
+            <BrandMark height={25} className="hidden sm:block lg:hidden" />
+            <BrandMark height={22} className="sm:hidden" />
           </button>
 
-          {/* Center: Visible right on the top bar from md (768px+) — no hidden desktop hamburger */}
+          {/* Center: Visible right on the top bar from md (768px+) with zero overflow */}
           {isLanding && (
             <nav
               aria-label="Page sections"
-              className="hidden md:flex items-center gap-3 lg:gap-6 min-w-0"
+              className="hidden md:flex items-center gap-3 lg:gap-5 xl:gap-6 min-w-0"
             >
               {LANDING_ANCHORS.map((item) => (
                 <a
                   key={item.href}
                   href={item.href}
-                  className="group relative whitespace-nowrap py-1 text-[13px] font-normal text-ink-muted transition-colors hover:text-ink"
+                  className="group relative whitespace-nowrap py-1 text-[12px] lg:text-[13px] font-normal text-ink-muted transition-colors hover:text-ink"
                 >
                   {item.label}
                   <span
