@@ -1193,6 +1193,7 @@ def profile_unified_table(
                 is_key_candidate = (
                     bool(col_tokens & _KEY_TOKENS)
                     and valid_count >= 5
+                    and effective_missing_rate <= 0.15
                     and 0.70 <= (distinct_trimmed / max(1, valid_count)) < 1.0
                 )
 

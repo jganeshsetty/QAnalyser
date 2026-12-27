@@ -834,6 +834,7 @@ def _execute_step(
 
     if step.kind == "dedup_keys":
         part_sql = ", ".join(quote_ident(c) for c in step.dedup_columns)
+        not_null_sql = " AND ".join(f"{quote_ident(c)} IS NOT NULL" for c in step.dedup_columns)
         order_sql = ""
         if step.order_by_column:
             direction = "ASC" if step.keep == "first" else "DESC"
@@ -842,8 +843,15 @@ def _execute_step(
             conn.execute(
                 f"""
                 CREATE OR REPLACE TEMP TABLE {next_table} AS
+                WITH __keyed AS (
+                    SELECT * FROM {prev_table}
+                    WHERE {not_null_sql}
+                    QUALIFY row_number() OVER (PARTITION BY {part_sql}{order_sql}) = 1
+                )
+                SELECT * FROM __keyed
+                UNION ALL BY NAME
                 SELECT * FROM {prev_table}
-                QUALIFY row_number() OVER (PARTITION BY {part_sql}{order_sql}) = 1
+                WHERE NOT ({not_null_sql})
                 """
             )
         curr_rows = _table_count(conn, next_table)
@@ -1375,6 +1383,7 @@ def _verify_quality_gates(
     quality_score_after: float,
     preverified_parquet: tuple[bool, int, bool] | None = None,
     use_single_thread: bool = True,
+    key_dedup_removed: int = 0,
 ) -> list[QualityGateResult]:
     """Run real DuckDB post-cleaning verification gates (0 LLM tokens)."""
     gates: list[QualityGateResult] = []
@@ -1436,10 +1445,17 @@ def _verify_quality_gates(
         last_key = key_dedup_steps[-1]
         if all(k in live_cols for k in last_key.dedup_columns):
             k_sql = ", ".join(quote_ident(k) for k in last_key.dedup_columns)
+            not_null_sql = " AND ".join(f"{quote_ident(k)} IS NOT NULL" for k in last_key.dedup_columns)
             kdup_res = conn.execute(
                 f"""
                 SELECT COALESCE(SUM(cnt - 1), 0)::BIGINT
-                FROM (SELECT COUNT(*)::BIGINT AS cnt FROM {final_table} GROUP BY {k_sql} HAVING COUNT(*) > 1)
+                FROM (
+                    SELECT COUNT(*)::BIGINT AS cnt
+                    FROM {final_table}
+                    WHERE {not_null_sql}
+                    GROUP BY {k_sql}
+                    HAVING COUNT(*) > 1
+                )
                 """
             ).fetchone()
             rem_kdups = int(kdup_res[0] or 0) if kdup_res else 0
@@ -1449,11 +1465,23 @@ def _verify_quality_gates(
                     passed=rem_kdups == 0,
                     before_value=f"keys={','.join(last_key.dedup_columns)}",
                     after_value=f"{rem_kdups:,} duplicate keys",
-                    detail="All deduplication keys are unique in output."
+                    detail="All non-null deduplication keys are unique in output (NULL keys preserved safely)."
                     if rem_kdups == 0
                     else f"{rem_kdups} duplicate key rows remain.",
                 )
             )
+        excessive_drop = rows_input >= 20 and key_dedup_removed > int(rows_input * 0.25)
+        gates.append(
+            QualityGateResult(
+                gate_name="dedup_retention_sanity",
+                passed=not excessive_drop,
+                before_value=f"{rows_input:,} rows",
+                after_value=f"{key_dedup_removed:,} dropped by key",
+                detail="Key deduplication preserved expected row volume."
+                if not excessive_drop
+                else f"Key deduplication removed over 25% of input rows ({key_dedup_removed:,} dropped); review key selection.",
+            )
+        )
 
     # 3. Disguised null cleanup gate (case-insensitive).
     disguised_steps = [
@@ -1641,19 +1669,38 @@ def _verify_quality_gates(
             )
         )
 
-    # 10. Unresolved null documentation gate (explicitly documents blank dates & remaining nulls).
+    # 10. Unresolved null documentation + empty-column regression gate.
     unresolved_dates = []
     unresolved_other = []
+    wiped_columns = []
+    raw_non_null_cols = {
+        c.name.strip().lower().replace(" ", "_")
+        for c in fingerprint_before.columns
+        if c.null_rate < 1.0
+    }
     for c_name in sorted(live_cols):
         qc = quote_ident(c_name)
         nr = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {final_table} WHERE {qc} IS NULL").fetchone()
         n_cnt = int(nr[0] or 0) if nr else 0
         if n_cnt <= 0:
             continue
+        if rows_output > 0 and n_cnt == rows_output and c_name.strip().lower().replace(" ", "_") in raw_non_null_cols:
+            wiped_columns.append(c_name)
         if _column_is_date(conn, final_table, c_name):
             unresolved_dates.append(f"{c_name}={n_cnt}")
         else:
             unresolved_other.append(f"{c_name}={n_cnt}")
+    gates.append(
+        QualityGateResult(
+            gate_name="no_unexpected_empty_columns",
+            passed=not wiped_columns,
+            before_value="non-empty check",
+            after_value="0 wiped" if not wiped_columns else f"{len(wiped_columns)} empty",
+            detail="All surviving columns with input data still contain values after cleaning."
+            if not wiped_columns
+            else f"Column(s) became 100% NULL after cleaning: {wiped_columns[:8]}",
+        )
+    )
     summary_notes = unresolved_dates + unresolved_other
     gates.append(
         QualityGateResult(
@@ -2132,6 +2179,11 @@ def run_execute_job(
                 (local_output_dir if local_output_dir is not None else work_dir)
                 / f"{_dataset_slug(dataset_name)}-cleaned.zip"
             )
+            key_dedup_removed = sum(
+                a.rows_affected
+                for a in applied_audits
+                if a.applied and a.op == "deduplicate_by_keys"
+            )
             quality_gates = _verify_quality_gates(
                 conn,
                 final_table=current_table,
@@ -2146,6 +2198,7 @@ def run_execute_job(
                 quality_score_after=quality_score_after,
                 preverified_parquet=(shards_zstd_ok, shards_readback_rows, True),
                 use_single_thread=use_single_thread,
+                key_dedup_removed=key_dedup_removed,
             )
 
             duckdb_version = duckdb.__version__

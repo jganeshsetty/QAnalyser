@@ -172,7 +172,7 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             if score > date_order_score:
                 date_order_score = score
                 date_order_col = name
-        if col.is_key_candidate:
+        if col.is_key_candidate and col.null_rate <= 0.15:
             key_candidates.append(name)
 
         # 3a. Deep whitespace, NBSP, BOM, control-char & multi-space hygiene.
@@ -447,7 +447,8 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
         )
     )
 
-    if key_candidates:
+    has_missing_col_drift = any(d.kind == "missing_column" for d in fingerprint.schema_drift)
+    if key_candidates and not has_missing_col_drift:
         pk = key_candidates[0]
         rules.append(
             DeduplicateByKeysRule(
