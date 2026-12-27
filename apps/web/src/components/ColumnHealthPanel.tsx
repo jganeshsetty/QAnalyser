@@ -1,9 +1,13 @@
 import * as React from "react";
 import type {
+  AppliedRuleAudit,
+  ColumnDiffSummary,
   ColumnProfile,
   DatasetFingerprint,
   SchemaDriftEvent,
 } from "@qanalysis/contracts";
+import { partitionColumnOperations } from "../lib/roadmapBuilder";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import {
   ChevronDown,
   ChevronRight,
@@ -22,6 +26,8 @@ import { Progress } from "./ui/progress";
 
 export interface ColumnHealthPanelProps {
   fingerprint: DatasetFingerprint;
+  columnDiffs?: ColumnDiffSummary[];
+  appliedRules?: AppliedRuleAudit[];
 }
 
 type ColumnFilter = "all" | "high_risk" | "pii" | "drift";
@@ -64,10 +70,15 @@ function formatDriftKind(kind: SchemaDriftEvent["kind"]): string {
   }
 }
 
-export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
+export function ColumnHealthPanel({
+  fingerprint,
+  columnDiffs = [],
+  appliedRules = [],
+}: ColumnHealthPanelProps) {
   const [query, setQuery] = React.useState("");
   const [filter, setFilter] = React.useState<ColumnFilter>("all");
   const [expanded, setExpanded] = React.useState<Set<string>>(() => new Set());
+  const [diffOpen, setDiffOpen] = React.useState(false);
 
   const driftColumnSet = React.useMemo(() => {
     const s = new Set<string>();
@@ -632,6 +643,90 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
           </table>
         </div>
       </Card>
+
+      {/* Consolidated Before vs After Column Diff (collapsed by default) */}
+      {columnDiffs.length > 0 && (
+        <Card className="overflow-hidden print-avoid-break">
+          <Collapsible open={diffOpen} onOpenChange={setDiffOpen}>
+            <CollapsibleTrigger className="flex min-h-14 w-full items-center justify-between gap-4 px-5 py-4 text-left transition-colors hover:bg-surface-muted sm:px-6">
+              <div className="flex items-center gap-2.5">
+                <ChevronDown
+                  className={cn(
+                    "h-4 w-4 shrink-0 text-ink-muted transition-transform",
+                    !diffOpen && "-rotate-90",
+                  )}
+                  aria-hidden="true"
+                />
+                <span className="text-sm font-medium text-ink">
+                  Before vs. after column changes ({formatCount(columnDiffs.length)})
+                </span>
+              </div>
+              <span className="hidden sm:inline text-xs text-ink-muted">
+                Types, empty cells, and actions per column
+              </span>
+            </CollapsibleTrigger>
+
+            <CollapsibleContent className="border-t border-[var(--divider-soft)]">
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[660px] text-left text-sm">
+                  <thead className="border-b border-[var(--divider-soft)] bg-surface-muted text-[11px] font-mono uppercase tracking-[0.06em] text-ink-muted">
+                    <tr>
+                      <th className="px-5 py-2.5 sm:px-6">Column</th>
+                      <th className="px-3 py-2.5">Type</th>
+                      <th className="px-3 py-2.5 text-right">Empty</th>
+                      <th className="px-3 py-2.5 text-right">Errors</th>
+                      <th className="px-5 py-2.5 sm:px-6">Changes made</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--divider-soft)]">
+                    {columnDiffs.map((diff) => {
+                      const { activeOps } = partitionColumnOperations(
+                        diff,
+                        appliedRules,
+                      );
+                      return (
+                        <tr key={diff.column}>
+                          <td className="px-5 py-2.5 sm:px-6 font-mono text-xs text-ink">
+                            {diff.column}
+                          </td>
+                          <td className="px-3 py-2.5 font-mono text-xs text-ink-muted whitespace-nowrap">
+                            {diff.typeBefore === diff.typeAfter
+                              ? diff.typeAfter
+                              : `${diff.typeBefore} → ${diff.typeAfter}`}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap text-ink">
+                            {formatCount(diff.nullsBefore)} → {formatCount(diff.nullsAfter)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap text-ink">
+                            {formatCount(diff.disguisedNullsBefore)} →{" "}
+                            {formatCount(diff.disguisedNullsAfter)}
+                          </td>
+                          <td className="px-5 py-2.5 sm:px-6">
+                            {activeOps.length === 0 ? (
+                              <span className="text-xs text-ink-muted">No changes</span>
+                            ) : (
+                              <div className="flex flex-wrap gap-1.5">
+                                {activeOps.map((op) => (
+                                  <span
+                                    key={op}
+                                    className="border border-[var(--divider-soft)] bg-surface-muted px-1.5 py-0.5 font-mono text-[10px] text-ink"
+                                  >
+                                    {op}
+                                  </span>
+                                ))}
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </CollapsibleContent>
+          </Collapsible>
+        </Card>
+      )}
     </div>
   );
 }

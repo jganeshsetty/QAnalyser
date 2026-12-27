@@ -158,7 +158,7 @@ export function LearnConceptPanel({
         <div className="flex items-center gap-2 min-w-0">
           <BookOpen className="h-4 w-4 shrink-0 text-ink" aria-hidden="true" />
           <span className="text-sm font-medium text-ink truncate">
-            Learn While It Runs
+            How this step works
           </span>
         </div>
         {onClose && (

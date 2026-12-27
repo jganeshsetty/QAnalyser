@@ -233,6 +233,186 @@ function stageIndexForStatus(status: JobStatus): number {
   }
 }
 
+export interface SimpleStageSummary {
+  stepNumber: 1 | 2 | 3 | 4;
+  id: "upload" | "check" | "clean" | "ready";
+  title: string;
+  subtitle: string;
+  state: RoadmapNodeState;
+}
+
+const GATE_LABEL_MAP: Record<string, string> = {
+  row_retention_sanity: "Rows preserved safely",
+  exact_deduplication_integrity: "No duplicate rows left",
+  key_deduplication_integrity: "Unique ID check",
+  dedup_retention_sanity: "Deduplication row safety",
+  disguised_null_cleanup: "Error text cleaned",
+  pii_masking_verification: "Private fields protected",
+  schema_and_zstd_parquet: "Clean Parquet readable",
+  csv_export_readable: "Clean CSV readable",
+  bundle_zip_integrity: "ZIP download verified",
+  valid_decimal_preservation: "Exact decimals kept",
+  algebraic_invariant_consistency: "Row math kept accurate",
+  no_unexpected_empty_columns: "No columns accidentally emptied",
+  unresolved_null_documentation: "Remaining blanks documented",
+  quality_score_delta: "Quality score maintained",
+};
+
+export function humanizeGateName(gateName: string): string {
+  const mapped = GATE_LABEL_MAP[gateName];
+  if (mapped) return mapped;
+  const spaced = gateName.replace(/_/g, " ").trim();
+  return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : gateName;
+}
+
+export function cleanGateDetail(raw: string): string {
+  // Replace raw Python-style list dumps like other=['amount=7402', 'asin=1'] with readable counts.
+  return raw
+    .replace(/\(dates=none;\s*other=\[([^\]]+)\]\)/gi, (_m, inner: string) => {
+      const items = inner
+        .replace(/'/g, "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((pair) => {
+          const [k, v] = pair.split("=");
+          return k && v ? `${k.trim()} (${Number(v).toLocaleString("en-US")})` : pair;
+        });
+      return `— ${items.slice(0, 5).join(", ")}${items.length > 5 ? "…" : ""}`;
+    })
+    .replace(/\(dates=\[([^\]]+)\];\s*other=none\)/gi, (_m, inner: string) => {
+      return `— blank dates in ${inner.replace(/'/g, "")}`;
+    })
+    .replace(/ZSTD=True/g, "Zstd compressed");
+}
+
+export function partitionAndSortReceipts(receipts: RoadmapReceipt[]): {
+  primary: RoadmapReceipt[];
+  skipped: RoadmapReceipt[];
+} {
+  const primary: RoadmapReceipt[] = [];
+  const skipped: RoadmapReceipt[] = [];
+  for (const r of receipts) {
+    const label = (r.rowsLabel ?? "").toLowerCase();
+    if (label === "skipped" || label === "disabled") {
+      skipped.push(r);
+    } else {
+      primary.push(r);
+    }
+  }
+  return { primary, skipped };
+}
+
+export function partitionAndSortAppliedRules(rules: AppliedRuleAudit[]): {
+  applied: AppliedRuleAudit[];
+  skipped: AppliedRuleAudit[];
+} {
+  const applied = rules
+    .filter((r) => r.applied)
+    .sort((a, b) => {
+      // Rules that actually changed rows first, then 0-row passes.
+      if (a.rowsAffected > 0 && b.rowsAffected === 0) return -1;
+      if (a.rowsAffected === 0 && b.rowsAffected > 0) return 1;
+      return b.rowsAffected - a.rowsAffected;
+    });
+  const skipped = rules.filter((r) => !r.applied);
+  return { applied, skipped };
+}
+
+export function buildSimpleFourStageSummary(job: JobSummary): {
+  stages: SimpleStageSummary[];
+  statusSentence: string;
+} {
+  const s = job.status;
+  const uploadState: RoadmapNodeState =
+    s === "created" || s === "uploading"
+      ? "active"
+      : s === "failed" && job.uploadedFiles < job.totalFiles
+        ? "failed"
+        : s === "cancelled" || s === "expired"
+          ? job.uploadedFiles >= job.totalFiles
+            ? "done"
+            : "pending"
+          : "done";
+
+  const checkState: RoadmapNodeState =
+    s === "profiling"
+      ? "active"
+      : s === "planning" ||
+          s === "awaiting_review" ||
+          s === "cleaning" ||
+          s === "verifying" ||
+          s === "completed"
+        ? "done"
+        : s === "failed" && uploadState === "done" && job.stageProgress < 30
+          ? "failed"
+          : "pending";
+
+  const cleanState: RoadmapNodeState =
+    s === "awaiting_review"
+      ? "paused"
+      : s === "planning" || s === "cleaning"
+        ? "active"
+        : s === "verifying" || s === "completed"
+          ? "done"
+          : s === "failed" && checkState === "done" && job.stageProgress < 90
+            ? "failed"
+            : "pending";
+
+  const readyState: RoadmapNodeState =
+    s === "completed"
+      ? "done"
+      : s === "verifying"
+        ? "active"
+        : s === "failed" && cleanState === "done"
+          ? "failed"
+          : "pending";
+
+  let statusSentence = "Preparing your upload…";
+  switch (s) {
+    case "uploading":
+      statusSentence = "Uploading your files securely to temporary cloud storage…";
+      break;
+    case "profiling":
+      statusSentence = "Checking columns, empty spaces, and private details in your file…";
+      break;
+    case "planning":
+      statusSentence = "Building a safe step-by-step cleaning plan…";
+      break;
+    case "awaiting_review":
+      statusSentence = "Paused for your review. Check the Cleaning Rules tab, then click Apply & Run.";
+      break;
+    case "cleaning":
+      statusSentence = "Cleaning blanks, typos, dates, numbers, and duplicates automatically…";
+      break;
+    case "verifying":
+      statusSentence = "Running final quality checks and packaging your clean downloads…";
+      break;
+    case "completed":
+      statusSentence = "All done — your clean files and summary report are ready below.";
+      break;
+    case "failed":
+      statusSentence = "Something stopped this job. See the error message below.";
+      break;
+    case "cancelled":
+      statusSentence = "This job was cancelled and temporary files were deleted.";
+      break;
+    case "expired":
+      statusSentence = "This job expired after its 12-hour temporary retention window.";
+      break;
+  }
+
+  return {
+    statusSentence,
+    stages: [
+      { stepNumber: 1, id: "upload", title: "Upload", subtitle: "Send file safely", state: uploadState },
+      { stepNumber: 2, id: "check", title: "Check File", subtitle: "Scan columns & issues", state: checkState },
+      { stepNumber: 3, id: "clean", title: "Clean Data", subtitle: "Apply safe fixes", state: cleanState },
+      { stepNumber: 4, id: "ready", title: "Ready", subtitle: "Checks & download", state: readyState },
+    ],
+  };
+}
+
 export function buildCleaningRoadmap(params: {
   job: JobSummary;
   events: JobEvent[];
@@ -412,13 +592,30 @@ export function buildCleaningRoadmap(params: {
     (r) => ("applied" in r ? r.applied : r.enabled),
   ).length;
 
+  const metricForState = (st: RoadmapNodeState, doneMetric: string | null): string | null => {
+    if (st === "done") return doneMetric;
+    if (st === "active") return "Running…";
+    if (st === "paused") return "Review";
+    if (st === "failed") return "Stopped";
+    return null;
+  };
+
+  const s0 = nodeState(0);
+  const s1 = nodeState(1);
+  const s2 = nodeState(2);
+  const s3 = nodeState(3);
+  const s4 = nodeState(4);
+  const s5 = nodeState(5);
+  const s6 = nodeState(6);
+  const s7 = nodeState(7);
+
   return [
     {
       id: "upload",
       stepNumber: 1,
       title: "Upload",
-      shortSubtitle: "Direct stream to S3",
-      state: nodeState(0),
+      shortSubtitle: "Encrypted cloud upload",
+      state: s0,
       headlineMetric: formatBytes(job.totalBytes),
       learnTopicId: "upload_streaming",
       receipts: uploadReceipts,
@@ -426,22 +623,24 @@ export function buildCleaningRoadmap(params: {
     {
       id: "profile",
       stepNumber: 2,
-      title: "Profile",
-      shortSubtitle: "Metadata & PII scan",
-      state: nodeState(1),
+      title: "Check File",
+      shortSubtitle: "Checking columns & private info",
+      state: s1,
       headlineMetric: fingerprint
         ? `${formatCount(fingerprint.unifiedRowCount)} rows`
-        : null,
+        : metricForState(s1, null),
       learnTopicId: "profiling_overview",
       receipts: profileReceipts,
     },
     {
       id: "plan",
       stepNumber: 3,
-      title: "Plan",
-      shortSubtitle: "Whitelisted recipe",
-      state: nodeState(2),
-      headlineMetric: rules ? `${rules.filter((r) => r.enabled).length} active` : null,
+      title: "Plan Fixes",
+      shortSubtitle: "Choosing safe fixes",
+      state: s2,
+      headlineMetric: rules
+        ? `${rules.filter((r) => r.enabled).length} active`
+        : metricForState(s2, null),
       learnTopicId: algCount > 0 ? "algebraic_recovery" : "disguised_nulls",
       receipts: planReceipts,
     },
@@ -449,52 +648,63 @@ export function buildCleaningRoadmap(params: {
       id: "structure",
       stepNumber: 4,
       title: "Headers",
-      shortSubtitle: "Junk & snake_case",
-      state: nodeState(3),
-      headlineMetric: structCount > 0 ? `${structCount} rule${structCount === 1 ? "" : "s"}` : "Clean",
+      shortSubtitle: "Tidying column names",
+      state: s3,
+      headlineMetric: metricForState(
+        s3,
+        structCount > 0 ? `${structCount} rule${structCount === 1 ? "" : "s"}` : "Done",
+      ),
       learnTopicId: "header_normalization",
       receipts: structReceipts,
     },
     {
       id: "hygiene",
       stepNumber: 5,
-      title: "Nulls & Text",
-      shortSubtitle: "Trim, nulls & typos",
-      state: nodeState(4),
-      headlineMetric: hygAffected > 0 ? `${formatCount(hygAffected)} fixed` : "Verified",
+      title: "Blanks & Text",
+      shortSubtitle: "Cleaning blanks & typos",
+      state: s4,
+      headlineMetric: metricForState(
+        s4,
+        hygAffected > 0 ? `${formatCount(hygAffected)} fixed` : "Done",
+      ),
       learnTopicId: "disguised_nulls",
       receipts: hygReceipts,
     },
     {
       id: "types",
       stepNumber: 6,
-      title: "Types & Dates",
-      shortSubtitle: "Safe cast & ISO-8601",
-      state: nodeState(5),
-      headlineMetric: typeCount > 0 ? `${typeCount} cast${typeCount === 1 ? "" : "s"}` : "Typed",
+      title: "Numbers & Dates",
+      shortSubtitle: "Fixing numbers & dates",
+      state: s5,
+      headlineMetric: metricForState(
+        s5,
+        typeCount > 0 ? `${typeCount} cast${typeCount === 1 ? "" : "s"}` : "Done",
+      ),
       learnTopicId: "safe_type_casting",
       receipts: typeReceipts,
     },
     {
       id: "math_recovery",
       stepNumber: 7,
-      title: "Math & Outliers",
-      shortSubtitle: "Equations, FD & IQR",
-      state: nodeState(6),
-      headlineMetric:
-        mathRecovered > 0 ? `${formatCount(mathRecovered)} cells` : "Checked",
+      title: "Gaps & Outliers",
+      shortSubtitle: "Filling gaps & spotting outliers",
+      state: s6,
+      headlineMetric: metricForState(
+        s6,
+        mathRecovered > 0 ? `${formatCount(mathRecovered)} filled` : "Done",
+      ),
       learnTopicId: "algebraic_recovery",
       receipts: mathReceipts,
     },
     {
       id: "verify_ready",
       stepNumber: 8,
-      title: "Verify & Export",
-      shortSubtitle: "Dedup, Zstd & SHA-256",
-      state: nodeState(7),
+      title: "Final Checks",
+      shortSubtitle: "Checking output & packaging",
+      state: s7,
       headlineMetric: audit
-        ? `${audit.qualityGates.filter((g) => g.passed).length}/${audit.qualityGates.length} gates`
-        : null,
+        ? `${audit.qualityGates.filter((g) => g.passed).length}/${audit.qualityGates.length} passed`
+        : metricForState(s7, null),
       learnTopicId: "zstd_parquet",
       receipts: verifyReceipts,
     },

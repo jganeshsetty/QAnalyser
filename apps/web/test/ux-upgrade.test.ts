@@ -18,9 +18,13 @@ import {
 import {
   buildCleaningRoadmap,
   buildPlainEnglishBullets,
+  buildSimpleFourStageSummary,
+  cleanGateDetail,
   detectActiveLearnTopicId,
   extractUncompressedSavings,
   getRuleTargetLabel,
+  humanizeGateName,
+  partitionAndSortAppliedRules,
   partitionColumnOperations,
   syncComplianceSummaryGates,
 } from "../src/lib/roadmapBuilder";
@@ -353,5 +357,79 @@ describe("roadmapBuilder & archive_(3).zip screenshot fixes", () => {
       extractUncompressedSavings(mockEvents, 144944, 226558),
     );
     expect(bullets.some((b) => b.category === "Exact math" && b.metricBadge === "609 recovered")).toBe(true);
+  });
+
+  it("never shows premature Clean/Verified/Typed/Checked on pending profiling nodes and humanizes gates/rules", () => {
+    const profilingJob: JobSummary = {
+      ...mockJob,
+      status: "profiling",
+      stageProgress: 22,
+      qualityScoreBefore: null,
+      qualityScoreAfter: null,
+    };
+    const nodes = buildCleaningRoadmap({
+      job: profilingJob,
+      events: [],
+      fingerprint: null,
+      rules: null,
+      audit: null,
+    });
+    for (const id of ["structure", "hygiene", "types", "math_recovery", "verify_ready"]) {
+      const node = nodes.find((n) => n.id === id)!;
+      expect(node.state).toBe("pending");
+      expect(node.headlineMetric).toBeNull();
+    }
+
+    const four = buildSimpleFourStageSummary(profilingJob);
+    expect(four.stages).toHaveLength(4);
+    expect(four.stages.map((s) => s.state)).toEqual(["done", "active", "pending", "pending"]);
+
+    const reviewFour = buildSimpleFourStageSummary({ ...profilingJob, status: "awaiting_review" });
+    expect(reviewFour.stages[2]!.state).toBe("paused");
+
+    const doneFour = buildSimpleFourStageSummary(mockJob);
+    expect(doneFour.stages.every((s) => s.state === "done")).toBe(true);
+
+    expect(humanizeGateName("no_unexpected_empty_columns")).toBe("No columns accidentally emptied");
+    expect(
+      cleanGateDetail(
+        "Unresolved missing values preserved (dates=none; other=['amount=7402', 'asin=1'])",
+      ),
+    ).not.toContain("['amount=7402'");
+
+    const sorted = partitionAndSortAppliedRules([
+      {
+        ruleId: "s1",
+        op: "clip_outliers_iqr",
+        column: "a",
+        category: "outliers",
+        rationale: "skip",
+        applied: false,
+        skippedReason: "Disabled",
+        rowsAffected: 0,
+      },
+      {
+        ruleId: "a0",
+        op: "trim_whitespace",
+        column: "b",
+        category: "hygiene",
+        rationale: "trim",
+        applied: true,
+        skippedReason: null,
+        rowsAffected: 0,
+      },
+      {
+        ruleId: "a1",
+        op: "drop_exact_duplicates",
+        column: null,
+        category: "deduplication",
+        rationale: "dedup",
+        applied: true,
+        skippedReason: null,
+        rowsAffected: 1347,
+      },
+    ]);
+    expect(sorted.applied.map((r) => r.ruleId)).toEqual(["a1", "a0"]);
+    expect(sorted.skipped.map((r) => r.ruleId)).toEqual(["s1"]);
   });
 });

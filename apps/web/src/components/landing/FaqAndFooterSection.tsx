@@ -167,8 +167,7 @@ export function FaqAndFooterSection({
             <div className="col-span-2 md:col-span-1 space-y-3">
               <BrandMark height={30} />
               <p className="max-w-xs text-xs leading-relaxed text-ink-muted">
-                Simple, private, automatic data cleaning. Upload messy files, see
-                every fix clearly, and download ready-to-use outputs.
+                Simple, private, automatic data cleaning — best for CSV files and any files (including ZIP) under 1 GB.
               </p>
             </div>
 

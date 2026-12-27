@@ -72,7 +72,7 @@ export function CostEstimatorSection({
             From small spreadsheets to 100 GB folders
           </h2>
           <p className="text-sm sm:text-base text-ink-muted">
-            Move the slider to see how QAnalysis handles your file size automatically.
+            Best for CSV files and any files (including ZIP) under 1 GB. Move the slider to see how QAnalysis handles larger sizes.
           </p>
         </div>
 

@@ -54,9 +54,7 @@ export function HeroSection({
           </h1>
 
           <p className="max-w-xl text-[14px] sm:text-[16px] lg:text-[17px] leading-[1.6] font-normal text-ink-muted">
-            Upload a CSV, Excel sheet, or ZIP folder. QAnalysis fixes blanks,
-            error text, dates, duplicates, and private details — then gives you
-            clean files and an easy-to-read report.
+            Best for CSV files and any supported files (including ZIP folders) under 1 GB. QAnalysis fixes blanks, error text, dates, duplicates, and private details — then gives you clean files and an easy-to-read report.
           </p>
 
           <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3 pt-1">

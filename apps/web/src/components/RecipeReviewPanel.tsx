@@ -180,7 +180,7 @@ export function RecipeReviewPanel({
         <div className="space-y-1.5 max-w-2xl">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-medium tracking-tight text-ink">
-              Cleaning recipe
+              Review cleaning rules
             </h2>
             <Badge variant="accent">
               <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />

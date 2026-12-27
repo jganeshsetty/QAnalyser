@@ -415,10 +415,10 @@ export function UploadDropzone({
               </RollButton>
               <p className="text-xs text-ink-muted text-center sm:text-right">
                 {storageMode === "s3"
-                  ? "Direct browser → Amazon S3 multipart PUT"
+                  ? "Encrypted direct cloud upload · Best under 1 GB"
                   : storageMode === "local_dev"
-                    ? "Local dev storage sink active"
-                    : "Temporary 12-hour encrypted cloud workspace"}
+                    ? "Local development mode · Best under 1 GB"
+                    : "Temporary 12-hour private workspace · Best under 1 GB"}
               </p>
             </div>
           </div>

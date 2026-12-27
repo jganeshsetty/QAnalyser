@@ -7,7 +7,7 @@ import type {
   JobMode,
   JobSummary,
 } from "@qanalysis/contracts";
-import { ArrowLeft, BarChart3, CheckCircle2, FileCheck2 } from "lucide-react";
+import { BarChart3, CheckCircle2, FileCheck2 } from "lucide-react";
 import {
   approveRecipe,
   cancelJob,
@@ -53,7 +53,6 @@ import { ColumnHealthPanel } from "./components/ColumnHealthPanel";
 import { RecipeReviewPanel } from "./components/RecipeReviewPanel";
 import { AuditReportView } from "./components/AuditReportView";
 import { JobsHistoryDrawer } from "./components/JobsHistoryDrawer";
-import { Button } from "./components/ui/button";
 import { Sheet } from "./components/ui/sheet";
 import { Skeleton } from "./components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "./components/ui/tabs";
@@ -151,12 +150,6 @@ export function App() {
   const [approving, setApproving] = React.useState(false);
   const [approveError, setApproveError] = React.useState<string | null>(null);
   const [cancelling, setCancelling] = React.useState(false);
-
-  // Study rail & mobile sheet state ("Learn While It Runs")
-  const [studyOpenDesktop, setStudyOpenDesktop] = React.useState(true);
-  const [studySheetMobileOpen, setStudySheetMobileOpen] = React.useState(false);
-  const [followLiveStudy, setFollowLiveStudy] = React.useState(true);
-  const [manualTopicId, setManualTopicId] = React.useState("upload_streaming");
 
   const uploaderRef = React.useRef<MultipartUploadManager | null>(null);
   const lastEventIdRef = React.useRef<number>(0);
@@ -294,7 +287,6 @@ export function App() {
         if (detail.job.status === "completed" && detail.audit) {
           lastAutoTabStatusRef.current = detail.job.status;
           setActiveTab("report");
-          setStudyOpenDesktop(false);
         } else if (
           detail.job.status === "awaiting_review" &&
           detail.recipe
@@ -447,8 +439,6 @@ export function App() {
     setUploadSnapshot(null);
     setActiveJobPreviews([]);
     setApproveError(null);
-    setFollowLiveStudy(true);
-    setStudyOpenDesktop(true);
     lastEventIdRef.current = 0;
     seededRecipeShaRef.current = null;
     lastAutoTabStatusRef.current = null;
@@ -491,8 +481,6 @@ export function App() {
       setJobLoadError(null);
       setApproveError(null);
       setActiveTab("health");
-      setFollowLiveStudy(true);
-      setStudyOpenDesktop(true);
       setActiveJobPreviews(localPreviews);
       setActiveJobId(response.job.id);
       setActiveJobToken(response.jobToken);
@@ -634,29 +622,6 @@ export function App() {
     }
   }, [activeJobId, activeJobToken, approving, draftRules]);
 
-  const handleStudyTopic = React.useCallback((topicId: string) => {
-    setManualTopicId(topicId);
-    setFollowLiveStudy(false);
-    if (typeof window !== "undefined" && window.innerWidth < 1024) {
-      setStudySheetMobileOpen(true);
-    } else {
-      setStudyOpenDesktop(true);
-    }
-  }, []);
-
-  const handleToggleStudy = React.useCallback(() => {
-    if (typeof window !== "undefined" && window.innerWidth < 1024) {
-      setStudySheetMobileOpen((v) => !v);
-    } else {
-      setStudyOpenDesktop((v) => !v);
-    }
-  }, []);
-
-  const liveTopicId = React.useMemo(() => {
-    if (!jobDetail) return "upload_streaming";
-    return detectActiveLearnTopicId(jobDetail.job, jobEvents);
-  }, [jobDetail, jobEvents]);
-
   const showUploadQueue =
     uploadSnapshot !== null &&
     (uploadSnapshot.isRunning ||
@@ -687,8 +652,6 @@ export function App() {
         healthError={healthError}
         isLanding={view === "landing"}
         onOpenWorkspace={resetToUploadView}
-        studyOpen={view === "job" ? studyOpenDesktop : false}
-        onToggleStudy={view === "job" ? handleToggleStudy : undefined}
       >
         {view === "landing" ? (
           <LandingPage
@@ -708,7 +671,7 @@ export function App() {
                 Upload &amp; clean your files
               </h1>
               <p className="max-w-2xl text-sm sm:text-base text-ink-muted">
-                Choose a file or folder below. You will see column names right away, follow every cleaning step live, and download clean files plus an easy summary report. Files delete automatically after 12 hours.
+                Best for CSV files and any supported files (including ZIP folders) under 1 GB. You will see column names right away, follow every cleaning step live, and download clean files plus an easy summary report. Files delete automatically after 12 hours.
               </p>
             </div>
             <div
@@ -745,24 +708,7 @@ export function App() {
           </div>
         ) : (
           <BlurFade>
-            <div className="space-y-6">
-              <div className="no-print flex flex-wrap items-center justify-between gap-2 border-b border-border pb-4">
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  onClick={resetToUploadView}
-                  className="-ml-2"
-                >
-                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                  New dataset upload
-                </Button>
-                {activeJobId && (
-                  <span className="font-mono text-[11px] uppercase tracking-[0.12em] text-ink-muted">
-                    RUN-{activeJobId.slice(0, 4).toUpperCase()}
-                  </span>
-                )}
-              </div>
-
+            <div className="mx-auto max-w-[1160px] space-y-6">
               {jobLoadError && (
                 <div
                   role="alert"
@@ -778,187 +724,145 @@ export function App() {
                   <Skeleton className="h-64 w-full" />
                 </div>
               ) : (
-                <div
-                  className={
-                    studyOpenDesktop
-                      ? "grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px] items-start"
-                      : "space-y-6"
-                  }
-                >
-                  <div className="space-y-6 min-w-0">
-                    {showUploadQueue && uploadSnapshot && jobDetail && (
-                      <UploadQueue
-                        datasetName={jobDetail.job.datasetName}
-                        snapshot={uploadSnapshot}
-                        onRetryFile={(fileId) => {
-                          void uploaderRef.current?.retryFile(fileId);
-                        }}
-                        onCancelFile={(fileId) => {
-                          uploaderRef.current?.cancelFile(fileId);
-                        }}
-                        onCancelAll={() => {
-                          uploaderRef.current?.cancelAll();
-                        }}
-                      />
-                    )}
+                <div className="space-y-6 min-w-0">
+                  {showUploadQueue && uploadSnapshot && jobDetail && (
+                    <UploadQueue
+                      datasetName={jobDetail.job.datasetName}
+                      snapshot={uploadSnapshot}
+                      onRetryFile={(fileId) => {
+                        void uploaderRef.current?.retryFile(fileId);
+                      }}
+                      onCancelFile={(fileId) => {
+                        uploaderRef.current?.cancelFile(fileId);
+                      }}
+                      onCancelAll={() => {
+                        uploaderRef.current?.cancelAll();
+                      }}
+                    />
+                  )}
 
-                    {showActiveIntake && jobDetail && (
-                      <PreflightIntakePanel
-                        previews={activeJobPreviews}
-                        preferences={preflightPrefs}
-                        onChangePreferences={handleUpdatePrefs}
-                        reviewMode={jobDetail.job.mode === "review_rules"}
-                        compact
-                      />
-                    )}
+                  {showActiveIntake && jobDetail && (
+                    <PreflightIntakePanel
+                      previews={activeJobPreviews}
+                      preferences={preflightPrefs}
+                      onChangePreferences={handleUpdatePrefs}
+                      reviewMode={jobDetail.job.mode === "review_rules"}
+                      compact
+                    />
+                  )}
 
-                    {jobDetail && (
-                      <PipelineTracker
-                        job={jobDetail.job}
-                        events={jobEvents}
-                        fingerprint={jobDetail.fingerprint}
-                        rules={draftRules.length > 0 ? draftRules : jobDetail.recipe?.recipe.rules ?? null}
-                        audit={jobDetail.audit}
-                        isPolling={isPolling}
-                        onCancelJob={() => {
-                          void handleCancelActiveJob();
-                        }}
-                        cancelling={cancelling}
-                        onStudyTopic={handleStudyTopic}
-                      />
-                    )}
+                  {jobDetail && (
+                    <PipelineTracker
+                      job={jobDetail.job}
+                      events={jobEvents}
+                      fingerprint={jobDetail.fingerprint}
+                      rules={
+                        draftRules.length > 0
+                          ? draftRules
+                          : jobDetail.recipe?.recipe.rules ?? null
+                      }
+                      audit={jobDetail.audit}
+                      isPolling={isPolling}
+                      onCancelJob={() => {
+                        void handleCancelActiveJob();
+                      }}
+                      cancelling={cancelling}
+                      onOpenReviewTab={() => setActiveTab("recipe")}
+                    />
+                  )}
 
-                    {jobDetail && (hasReport || hasRecipe || hasFingerprint) && (
-                      <Tabs
-                        value={
-                          (activeTab === "report" && hasReport) ||
-                          (activeTab === "recipe" && hasRecipe) ||
-                          (activeTab === "health" && hasFingerprint)
-                            ? activeTab
-                            : hasReport
-                              ? "report"
-                              : hasRecipe
-                                ? "recipe"
-                                : "health"
-                        }
-                        onValueChange={(next) => setActiveTab(next as DetailTab)}
-                      >
-                        <TabsList className="no-print">
-                          {hasReport && (
-                            <TabsTrigger value="report">
-                              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
-                              Compliance Report
-                            </TabsTrigger>
-                          )}
-                          {hasRecipe && (
-                            <TabsTrigger value="recipe">
-                              <FileCheck2 className="h-4 w-4" aria-hidden="true" />
-                              Recipe Review
-                              {jobDetail.job.status === "awaiting_review" && (
-                                <span className="h-1.5 w-1.5 bg-current animate-pulse" />
-                              )}
-                            </TabsTrigger>
-                          )}
-                          {hasFingerprint && (
-                            <TabsTrigger value="health">
-                              <BarChart3 className="h-4 w-4" aria-hidden="true" />
-                              Column Health
-                            </TabsTrigger>
-                          )}
-                        </TabsList>
-
-                        {hasReport && jobDetail.audit && activeJobToken && (
-                          <TabsContent value="report">
-                            <AuditReportView
-                              audit={jobDetail.audit}
-                              jobToken={activeJobToken}
-                              jobExpiresAt={jobDetail.job.expiresAt}
-                              events={jobEvents}
-                              onStudyTopic={handleStudyTopic}
-                              onStartAnother={resetToUploadView}
-                            />
-                          </TabsContent>
+                  {jobDetail && (hasReport || hasRecipe || hasFingerprint) && (
+                    <Tabs
+                      value={
+                        (activeTab === "report" && hasReport) ||
+                        (activeTab === "recipe" && hasRecipe) ||
+                        (activeTab === "health" && hasFingerprint)
+                          ? activeTab
+                          : hasReport
+                            ? "report"
+                            : hasRecipe
+                              ? "recipe"
+                              : "health"
+                      }
+                      onValueChange={(next) => setActiveTab(next as DetailTab)}
+                    >
+                      <TabsList className="no-print">
+                        {hasReport && (
+                          <TabsTrigger value="report">
+                            <CheckCircle2 className="h-4 w-4" aria-hidden="true" />
+                            Summary &amp; Downloads
+                          </TabsTrigger>
                         )}
-
-                        {hasRecipe && jobDetail.recipe && (
-                          <TabsContent value="recipe">
-                            <RecipeReviewPanel
-                              recipe={jobDetail.recipe.recipe}
-                              source={jobDetail.recipe.source}
-                              llmModel={jobDetail.recipe.llmModel}
-                              rules={draftRules}
-                              estimatedRows={
-                                jobDetail.fingerprint?.unifiedRowCount ??
-                                jobDetail.job.rowsInput
-                              }
-                              inputBytes={jobDetail.job.totalBytes}
-                              editable={
-                                jobDetail.job.status === "awaiting_review" &&
-                                !jobDetail.recipe.approved
-                              }
-                              onChangeRules={setDraftRules}
-                              onApprove={() => {
-                                void handleApproveRecipe();
-                              }}
-                              approving={approving}
-                              approveError={approveError}
-                              onStudyTopic={handleStudyTopic}
-                            />
-                          </TabsContent>
+                        {hasRecipe && (
+                          <TabsTrigger value="recipe">
+                            <FileCheck2 className="h-4 w-4" aria-hidden="true" />
+                            Cleaning Rules
+                            {jobDetail.job.status === "awaiting_review" && (
+                              <span className="h-1.5 w-1.5 bg-current animate-pulse" />
+                            )}
+                          </TabsTrigger>
                         )}
-
-                        {hasFingerprint && jobDetail.fingerprint && (
-                          <TabsContent value="health">
-                            <ColumnHealthPanel
-                              fingerprint={jobDetail.fingerprint}
-                            />
-                          </TabsContent>
+                        {hasFingerprint && (
+                          <TabsTrigger value="health">
+                            <BarChart3 className="h-4 w-4" aria-hidden="true" />
+                            Column Check
+                          </TabsTrigger>
                         )}
-                      </Tabs>
-                    )}
-                  </div>
+                      </TabsList>
 
-                  {studyOpenDesktop && (
-                    <aside className="hidden lg:block no-print" aria-label="Study guide">
-                      <LearnConceptPanel
-                        topicId={manualTopicId}
-                        liveTopicId={liveTopicId}
-                        followLive={followLiveStudy}
-                        onToggleFollowLive={() => setFollowLiveStudy((v) => !v)}
-                        onSelectTopic={(id) => {
-                          setManualTopicId(id);
-                          setFollowLiveStudy(false);
-                        }}
-                        onClose={() => setStudyOpenDesktop(false)}
-                      />
-                    </aside>
+                      {hasReport && jobDetail.audit && activeJobToken && (
+                        <TabsContent value="report">
+                          <AuditReportView
+                            audit={jobDetail.audit}
+                            jobToken={activeJobToken}
+                            jobExpiresAt={jobDetail.job.expiresAt}
+                            events={jobEvents}
+                          />
+                        </TabsContent>
+                      )}
+
+                      {hasRecipe && jobDetail.recipe && (
+                        <TabsContent value="recipe">
+                          <RecipeReviewPanel
+                            recipe={jobDetail.recipe.recipe}
+                            source={jobDetail.recipe.source}
+                            llmModel={jobDetail.recipe.llmModel}
+                            rules={draftRules}
+                            estimatedRows={
+                              jobDetail.fingerprint?.unifiedRowCount ??
+                              jobDetail.job.rowsInput
+                            }
+                            inputBytes={jobDetail.job.totalBytes}
+                            editable={
+                              jobDetail.job.status === "awaiting_review" &&
+                              !jobDetail.recipe.approved
+                            }
+                            onChangeRules={setDraftRules}
+                            onApprove={() => {
+                              void handleApproveRecipe();
+                            }}
+                            approving={approving}
+                            approveError={approveError}
+                          />
+                        </TabsContent>
+                      )}
+
+                      {hasFingerprint && jobDetail.fingerprint && (
+                        <TabsContent value="health">
+                          <ColumnHealthPanel
+                            fingerprint={jobDetail.fingerprint}
+                            columnDiffs={jobDetail.audit?.columnDiffs}
+                            appliedRules={jobDetail.audit?.appliedRules}
+                          />
+                        </TabsContent>
+                      )}
+                    </Tabs>
                   )}
                 </div>
               )}
             </div>
           </BlurFade>
         )}
-
-        {/* Mobile bottom sheet for Study Cards */}
-        <Sheet
-          open={studySheetMobileOpen}
-          onClose={() => setStudySheetMobileOpen(false)}
-          title="Learn While It Runs"
-          description="Synthetic examples & official references — zero raw rows."
-          side="bottom"
-        >
-          <LearnConceptPanel
-            inSheet
-            topicId={manualTopicId}
-            liveTopicId={liveTopicId}
-            followLive={followLiveStudy}
-            onToggleFollowLive={() => setFollowLiveStudy((v) => !v)}
-            onSelectTopic={(id) => {
-              setManualTopicId(id);
-              setFollowLiveStudy(false);
-            }}
-          />
-        </Sheet>
 
         <JobsHistoryDrawer
           open={historyOpen}

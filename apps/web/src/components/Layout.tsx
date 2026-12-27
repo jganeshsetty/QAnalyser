@@ -1,5 +1,5 @@
 import * as React from "react";
-import { BookOpen, History, Menu, Moon, Sun } from "lucide-react";
+import { History, Menu, Moon, Sun } from "lucide-react";
 import type { ThemePreference } from "../lib/theme";
 import type { HealthResponse } from "../lib/api";
 import { Button } from "./ui/button";
@@ -17,8 +17,6 @@ export interface LayoutProps {
   healthError: string | null;
   isLanding?: boolean;
   onOpenWorkspace?: () => void;
-  studyOpen?: boolean;
-  onToggleStudy?: () => void;
   children: React.ReactNode;
 }
 
@@ -116,8 +114,6 @@ export function Layout({
   healthError,
   isLanding = false,
   onOpenWorkspace,
-  studyOpen = false,
-  onToggleStudy,
   children,
 }: LayoutProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = React.useState(false);
@@ -231,18 +227,6 @@ export function Layout({
                   <span className="h-1.5 w-1.5 bg-ink" aria-hidden="true" />
                   Auto-deleted in 12h
                 </span>
-                {onToggleStudy && (
-                  <Button
-                    variant={studyOpen ? "default" : "outline"}
-                    size="sm"
-                    onClick={onToggleStudy}
-                    aria-pressed={studyOpen}
-                    className="gap-1.5 border-border hover:border-ink"
-                  >
-                    <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span className="hidden sm:inline">Learn Guide</span>
-                  </Button>
-                )}
                 <Button
                   variant="outline"
                   size="sm"

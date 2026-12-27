@@ -22,9 +22,7 @@ export function HowItWorksSection({ onOpenWorkspace }: HowItWorksSectionProps) {
                 Turn messy files into clean, ready-to-use data in 3 steps
               </h2>
               <p className="max-w-xl text-sm sm:text-base leading-relaxed text-ink-muted">
-                Real-world spreadsheets are full of blanks, typos, mixed date
-                formats, repeated rows, and hidden errors. QAnalysis cleans them
-                automatically — without making you write code or guess what changed.
+                Best for CSV files and any supported files (including ZIP folders) under 1 GB. QAnalysis cleans blanks, typos, dates, and duplicate rows automatically — without making you write code.
               </p>
             </div>
 
