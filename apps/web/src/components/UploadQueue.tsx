@@ -76,7 +76,7 @@ export function UploadQueue({
     <Card className="overflow-hidden">
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-border p-5 sm:p-6">
         <div className="space-y-1 min-w-0">
-          <h2 className="text-lg font-semibold tracking-tight text-ink truncate">
+          <h2 className="text-lg font-medium tracking-tight text-ink truncate">
             Uploading {datasetName}
           </h2>
           <p className="text-sm text-ink-muted tabular-nums">
@@ -91,10 +91,10 @@ export function UploadQueue({
 
         <div className="flex flex-wrap items-center gap-2.5">
           <div
-            className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-muted/60 px-3 py-1.5 text-xs"
+            className="inline-flex items-center gap-2 rounded-none border border-border bg-surface-muted/60 px-3 py-1.5 text-xs"
             title="Actual bytes of sliced File chunks currently held in browser RAM during multipart upload."
           >
-            <MemoryStick className="h-3.5 w-3.5 text-accent-text" aria-hidden="true" />
+            <MemoryStick className="h-3.5 w-3.5 text-ink" aria-hidden="true" />
             <span className="text-ink-muted">Active browser buffer</span>
             <span className="font-medium text-ink tabular-nums">
               {formatBytes(snapshot.activeChunkBytesInMemory)}
@@ -194,7 +194,9 @@ export function UploadQueue({
               />
 
               {item.errorMessage && (
-                <p className="text-xs text-danger-text">{item.errorMessage}</p>
+                <p className="border border-ink bg-ink px-2.5 py-1.5 font-mono text-xs text-canvas">
+                  {item.errorMessage}
+                </p>
               )}
             </li>
           );

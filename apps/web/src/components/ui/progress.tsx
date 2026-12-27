@@ -10,10 +10,10 @@ export interface ProgressProps {
 }
 
 const TONE_CLASS: Record<NonNullable<ProgressProps["tone"]>, string> = {
-  accent: "bg-accent",
-  success: "bg-success",
-  warning: "bg-warning",
-  danger: "bg-danger",
+  accent: "bg-ink",
+  success: "bg-ink",
+  warning: "bg-ink-muted",
+  danger: "bg-ink",
 };
 
 export function Progress({
@@ -35,14 +35,14 @@ export function Progress({
       aria-valuemax={100}
       aria-label={label}
       className={cn(
-        "relative w-full overflow-hidden rounded-full bg-surface-muted",
+        "relative w-full overflow-hidden rounded-none border border-[var(--border-frame)] bg-surface-muted",
         size === "sm" ? "h-1.5" : "h-2",
         className,
       )}
     >
       <div
         className={cn(
-          "h-full rounded-full transition-[width] duration-300 ease-out",
+          "h-full rounded-none transition-[width] duration-300 ease-out",
           TONE_CLASS[tone],
         )}
         style={{ width: `${pct}%` }}

@@ -3,11 +3,15 @@ import { cn } from "../../lib/utils";
 
 export const Card = React.forwardRef<
   HTMLDivElement,
-  React.HTMLAttributes<HTMLDivElement>
->(({ className, ...props }, ref) => (
+  React.HTMLAttributes<HTMLDivElement> & { interactive?: boolean }
+>(({ className, interactive = false, ...props }, ref) => (
   <div
     ref={ref}
-    className={cn("glass-surface rounded-2xl text-ink", className)}
+    className={cn(
+      "glass-surface rounded-none text-ink",
+      interactive && "glass-card-hover",
+      className,
+    )}
     {...props}
   />
 ));
@@ -31,7 +35,7 @@ export const CardTitle = React.forwardRef<
 >(({ className, ...props }, ref) => (
   <h2
     ref={ref}
-    className={cn("text-lg font-semibold tracking-tight text-ink", className)}
+    className={cn("text-lg font-normal tracking-[-0.025em] text-ink", className)}
     {...props}
   />
 ));

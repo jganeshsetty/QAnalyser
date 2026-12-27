@@ -93,15 +93,15 @@ export function JobsHistoryDrawer({
         type="button"
         aria-label="Close history drawer"
         onClick={onClose}
-        className="fixed inset-0 bg-ink/30 backdrop-blur-[2px] transition-opacity"
+        className="fixed inset-0 bg-[var(--backdrop-scrim)] backdrop-blur-[2px] transition-opacity"
       />
 
-      <aside className="glass-surface-elevated relative z-10 flex max-h-[82svh] w-full flex-col rounded-t-2xl sm:max-h-full sm:w-[400px] sm:rounded-none sm:rounded-l-2xl">
-        <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-border-strong sm:hidden" />
+      <aside className="glass-surface-elevated relative z-10 flex max-h-[82svh] w-full flex-col rounded-none border-t border-[var(--border-frame)] sm:max-h-full sm:w-[400px] sm:border-t-0 sm:border-l">
+        <div className="mx-auto mt-2 h-1 w-10 rounded-none bg-border-strong sm:hidden" />
 
-        <div className="flex items-center justify-between gap-2 border-b border-border px-5 py-4">
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-frame)] px-5 py-4">
           <div className="min-w-0">
-            <h2 className="text-md font-semibold text-ink">Job History</h2>
+            <h2 className="text-md font-medium text-ink">Job History</h2>
             <p className="text-xs text-ink-muted">
               Credentials stay locally in this browser
             </p>
@@ -133,7 +133,7 @@ export function JobsHistoryDrawer({
 
         <div className="flex-1 overflow-y-auto px-3 py-3">
           {error && (
-            <div className="mx-2 mb-3 rounded-lg border border-danger/25 bg-danger-soft px-3 py-2 text-xs text-danger-text">
+            <div className="mx-2 mb-3 rounded-none border border-ink bg-ink px-3 py-2 text-xs text-canvas">
               {error}
             </div>
           )}
@@ -156,9 +156,9 @@ export function JobsHistoryDrawer({
                   <li
                     key={cred.jobId}
                     className={cn(
-                      "rounded-xl border p-3 transition-colors",
+                      "rounded-none border p-3 transition-colors",
                       isActive
-                        ? "border-accent/35 bg-accent-soft/50"
+                        ? "border-ink bg-surface-muted"
                         : "border-border bg-surface-solid/60 hover:bg-surface-muted/60",
                     )}
                   >
@@ -191,7 +191,7 @@ export function JobsHistoryDrawer({
                               {hydrated.qualityScoreAfter !== null && (
                                 <>
                                   <span>·</span>
-                                  <span className="text-success-text font-medium">
+                                  <span className="text-ink font-medium">
                                     Score {formatScore(hydrated.qualityScoreAfter)}
                                   </span>
                                 </>
@@ -199,7 +199,7 @@ export function JobsHistoryDrawer({
                             </>
                           )}
                         </div>
-                        <span className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-accent-text">
+                        <span className="mt-1 inline-flex items-center gap-1 text-xs font-medium text-ink">
                           Open workspace
                           <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
                         </span>
@@ -211,7 +211,7 @@ export function JobsHistoryDrawer({
                         onClick={() => onDeleteJob(cred.jobId)}
                         aria-label={`Delete and purge ${cred.datasetName}`}
                         title="Cancel & purge from cloud and browser history"
-                        className="h-10 w-10 sm:h-8 sm:w-8 shrink-0 text-ink-muted hover:text-danger-text"
+                        className="h-10 w-10 sm:h-8 sm:w-8 shrink-0 text-ink-muted hover:text-ink"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </Button>

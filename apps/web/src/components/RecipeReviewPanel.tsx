@@ -1,10 +1,15 @@
+import * as React from "react";
 import type { CleaningRecipe, CleaningRule, RecipeSource } from "@qanalysis/contracts";
-import { Lock, Play, ShieldCheck } from "lucide-react";
+import { BookOpen, ChevronDown, Lock, ShieldCheck } from "lucide-react";
 import { formatCount } from "../lib/format";
+import { mapOpToLearnTopicId } from "../lib/learningCatalog";
+import { getRuleTargetLabel } from "../lib/roadmapBuilder";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { RollButton } from "./ui/roll-button";
 import { Card } from "./ui/card";
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { Switch } from "./ui/switch";
 
 export interface RecipeReviewPanelProps {
@@ -19,6 +24,7 @@ export interface RecipeReviewPanelProps {
   approveError: string | null;
   estimatedRows?: number | null;
   inputBytes?: number | null;
+  onStudyTopic?: (topicId: string) => void;
 }
 
 const PII_STRATEGIES = [
@@ -126,15 +132,6 @@ function sourceLabel(source: RecipeSource): string {
   }
 }
 
-function getRuleTarget(rule: CleaningRule): string | null {
-  if ("column" in rule) return rule.column;
-  if (rule.op === "deduplicate_by_keys") return rule.keys.join(", ");
-  if (rule.op === "drop_exact_duplicates") {
-    return rule.columns.length > 0 ? rule.columns.join(", ") : "all columns";
-  }
-  return null;
-}
-
 export function RecipeReviewPanel({
   recipe,
   source,
@@ -147,7 +144,9 @@ export function RecipeReviewPanel({
   approveError,
   estimatedRows,
   inputBytes,
+  onStudyTopic,
 }: RecipeReviewPanelProps) {
+  const [renamesExpanded, setRenamesExpanded] = React.useState(false);
   const isLargeDataset =
     (estimatedRows !== null && estimatedRows !== undefined && estimatedRows > 500_000) ||
     (inputBytes !== null && inputBytes !== undefined && inputBytes > 150 * 1024 * 1024);
@@ -155,6 +154,10 @@ export function RecipeReviewPanel({
   const phase4Rules = rules.filter((r) => getRulePhase(r) === "phase4");
   const allPhase4Enabled =
     phase4Rules.length > 0 && phase4Rules.every((r) => r.enabled);
+  const disabledMlCount = phase4Rules.filter((r) => !r.enabled).length;
+  const disabledOtherCount = rules.filter(
+    (r) => !r.enabled && getRulePhase(r) !== "phase4",
+  ).length;
 
   const updateRule = (ruleId: string, updater: (rule: CleaningRule) => CleaningRule) => {
     onChangeRules(rules.map((r) => (r.id === ruleId ? updater(r) : r)));
@@ -176,7 +179,7 @@ export function RecipeReviewPanel({
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border px-5 py-4 sm:px-6">
         <div className="space-y-1.5 max-w-2xl">
           <div className="flex flex-wrap items-center gap-2">
-            <h2 className="text-lg font-semibold tracking-tight text-ink">
+            <h2 className="text-lg font-medium tracking-tight text-ink">
               Cleaning recipe
             </h2>
             <Badge variant="accent">
@@ -191,7 +194,15 @@ export function RecipeReviewPanel({
             )}
           </div>
           <p className="text-sm text-ink-muted leading-relaxed">
-            {recipe.summary}
+            {groupedPhases.length}-phase active plan with {formatCount(enabledCount)} enabled rule(s)
+            {(disabledMlCount > 0 || disabledOtherCount > 0) && (
+              <>
+                {" "}({disabledMlCount > 0 ? `${disabledMlCount} optional ML` : ""}
+                {disabledMlCount > 0 && disabledOtherCount > 0 ? " + " : ""}
+                {disabledOtherCount > 0 ? `${disabledOtherCount} optional/clip` : ""} disabled by default)
+              </>
+            )}
+            .
           </p>
           <p className="text-xs text-ink-muted tabular-nums">
             {sourceLabel(source)}
@@ -206,22 +217,22 @@ export function RecipeReviewPanel({
         </div>
 
         {editable && (
-          <Button
+          <RollButton
+            variant="primary"
             size="lg"
             onClick={onApprove}
             disabled={approving}
             className="w-full sm:w-auto shrink-0"
           >
-            <Play className="h-4 w-4" aria-hidden="true" />
-            {approving ? "Dispatching…" : "Approve & Execute Cleaning"}
-          </Button>
+            {approving ? "Dispatching…" : "Approve & Run"}
+          </RollButton>
         )}
       </div>
 
       {approveError && (
         <div
           role="alert"
-          className="border-b border-danger/20 bg-danger-soft px-5 py-3 text-sm text-danger-text sm:px-6"
+          className="border-b border-ink bg-ink px-5 py-3 text-sm text-canvas sm:px-6"
         >
           {approveError}
         </div>
@@ -241,11 +252,20 @@ export function RecipeReviewPanel({
         <div className="divide-y divide-border">
           {groupedPhases.map((section) => {
             const sectionEnabled = section.items.filter((r) => r.enabled).length;
+            const renameItems =
+              section.key === "phase2"
+                ? section.items.filter((r) => r.op === "rename_column")
+                : [];
+            const nonRenameItems =
+              section.key === "phase2" && renameItems.length > 1
+                ? section.items.filter((r) => r.op !== "rename_column")
+                : section.items;
+
             return (
               <section key={section.key} aria-label={section.title}>
                 <div className="flex flex-wrap items-center justify-between gap-2 bg-surface-muted/45 px-5 py-3 sm:px-6">
                   <div>
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-ink">
+                    <h3 className="text-xs font-medium uppercase tracking-wide text-ink">
                       {section.title}{" "}
                       <span className="ml-1 font-normal text-ink-muted tabular-nums">
                         ({formatCount(sectionEnabled)}/{formatCount(section.items.length)} enabled)
@@ -265,9 +285,92 @@ export function RecipeReviewPanel({
                     </Button>
                   )}
                 </div>
+
+                {renameItems.length > 1 && (
+                  <div className="border-b border-[var(--divider-soft)] px-5 py-3 sm:px-6">
+                    <Collapsible open={renamesExpanded} onOpenChange={setRenamesExpanded}>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <CollapsibleTrigger className="inline-flex min-h-9 sm:min-h-8 items-center gap-2 rounded-none text-xs font-medium text-ink hover:text-ink">
+                          <ChevronDown
+                            className={cn(
+                              "h-3.5 w-3.5 text-ink-muted transition-transform",
+                              !renamesExpanded && "-rotate-90",
+                            )}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {renameItems.filter((r) => r.enabled).length}/{renameItems.length}{" "}
+                            column header renames → snake_case
+                          </span>
+                        </CollapsibleTrigger>
+                        {onStudyTopic && (
+                          <button
+                            type="button"
+                            onClick={() => onStudyTopic("header_normalization")}
+                            className="no-print inline-flex items-center gap-1 text-[11px] font-medium text-ink-muted hover:text-ink"
+                          >
+                            <BookOpen className="h-3 w-3" aria-hidden="true" />
+                            Study
+                          </button>
+                        )}
+                      </div>
+
+                      {!renamesExpanded && (
+                        <div className="mt-2.5 flex flex-wrap gap-1.5">
+                          {renameItems.map((r) =>
+                            r.op === "rename_column" ? (
+                              <span
+                                key={r.id}
+                                className={cn(
+                                  "inline-flex items-center gap-1 rounded-none border px-2 py-0.5 font-mono text-[11px]",
+                                  r.enabled
+                                    ? "border-border bg-canvas text-ink"
+                                    : "border-dashed border-border text-ink-muted line-through",
+                                )}
+                              >
+                                <span className="text-ink-muted">{r.column}</span>
+                                <span aria-hidden="true">→</span>
+                                <span className="text-ink">{r.newName}</span>
+                              </span>
+                            ) : null,
+                          )}
+                        </div>
+                      )}
+
+                      <CollapsibleContent className="mt-3 grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                        {renameItems.map((r) =>
+                          r.op === "rename_column" ? (
+                            <div
+                              key={r.id}
+                              className="flex items-center justify-between gap-2 rounded-none border border-border bg-surface-solid px-3 py-2 text-xs"
+                            >
+                              <div className="min-w-0 font-mono truncate">
+                                <span className="text-ink-muted">{r.column}</span>
+                                <span className="mx-1 text-ink-muted">→</span>
+                                <span className="text-ink">{r.newName}</span>
+                              </div>
+                              <Switch
+                                checked={r.enabled}
+                                disabled={!editable || approving}
+                                aria-label={`Toggle rename for ${r.column}`}
+                                onCheckedChange={(checked) =>
+                                  updateRule(r.id, (prev) => ({
+                                    ...prev,
+                                    enabled: checked,
+                                  }))
+                                }
+                              />
+                            </div>
+                          ) : null,
+                        )}
+                      </CollapsibleContent>
+                    </Collapsible>
+                  </div>
+                )}
+
                 <ul className="divide-y divide-border/70">
-                  {section.items.map((rule) => {
-                    const target = getRuleTarget(rule);
+                  {nonRenameItems.map((rule) => {
+                    const target = getRuleTargetLabel(rule);
                     return (
                       <li
                         key={rule.id}
@@ -279,11 +382,11 @@ export function RecipeReviewPanel({
                         <div className="flex flex-wrap items-start justify-between gap-4">
                           <div className="min-w-0 flex-1 space-y-2">
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className="font-mono text-xs font-medium rounded-md bg-surface-muted px-2 py-0.5 text-ink">
+                              <span className="font-mono text-xs font-medium rounded-none bg-surface-muted px-2 py-0.5 text-ink">
                                 {rule.op}
                               </span>
                               {target && (
-                                <span className="font-mono text-xs text-accent-text">
+                                <span className="font-mono text-xs text-ink">
                                   {target}
                                 </span>
                               )}
@@ -295,6 +398,16 @@ export function RecipeReviewPanel({
                                 <span className="text-xs text-ink-muted tabular-nums">
                                   ~{formatCount(rule.estimatedRowsAffected)} rows
                                 </span>
+                              )}
+                              {onStudyTopic && (
+                                <button
+                                  type="button"
+                                  onClick={() => onStudyTopic(mapOpToLearnTopicId(rule.op))}
+                                  className="no-print inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-surface-muted hover:text-ink"
+                                >
+                                  <BookOpen className="h-3 w-3" aria-hidden="true" />
+                                  Study
+                                </button>
                               )}
                             </div>
 
@@ -323,7 +436,7 @@ export function RecipeReviewPanel({
                                         : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {PII_STRATEGIES.map((s) => (
                                     <option key={s.value} value={s.value}>
@@ -354,7 +467,7 @@ export function RecipeReviewPanel({
                                         : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {IMPUTE_STRATEGIES.map((s) => (
                                     <option key={s.value} value={s.value}>
@@ -399,7 +512,7 @@ export function RecipeReviewPanel({
                                         : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {INVALID_ACTIONS.map((s) => (
                                     <option key={s.value} value={s.value}>
@@ -430,7 +543,7 @@ export function RecipeReviewPanel({
                                         : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {SCALE_METHODS.map((s) => (
                                     <option key={s.value} value={s.value}>
@@ -461,7 +574,7 @@ export function RecipeReviewPanel({
                                         : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {BIN_STRATEGIES.map((s) => (
                                     <option key={s.value} value={s.value}>
@@ -480,7 +593,7 @@ export function RecipeReviewPanel({
                                       prev.op === "bin_numeric" ? { ...prev, bins } : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {[3, 4, 5].map((n) => (
                                     <option key={n} value={String(n)}>
@@ -521,7 +634,7 @@ export function RecipeReviewPanel({
                                         : prev,
                                     );
                                   }}
-                                  className="min-h-11 sm:min-h-8 rounded-lg border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
+                                  className="min-h-11 sm:min-h-8 rounded-none border border-border-strong bg-surface-solid px-2.5 text-xs text-ink tabular-nums focus:border-accent focus:outline-none disabled:opacity-60"
                                 >
                                   {Array.from(
                                     new Set<number>([...IQR_MULTIPLIERS, rule.multiplier]),

@@ -2,7 +2,6 @@ import * as React from "react";
 import type { JobMode } from "@qanalysis/contracts";
 import {
   AlertCircle,
-  CloudUpload,
   FileSpreadsheet,
   FolderOpen,
   Trash2,
@@ -18,6 +17,7 @@ import {
 import { formatBytes, formatCount } from "../lib/format";
 import { cn } from "../lib/utils";
 import { Button } from "./ui/button";
+import { RollButton } from "./ui/roll-button";
 import { Badge } from "./ui/badge";
 import { Card } from "./ui/card";
 import { Switch } from "./ui/switch";
@@ -156,7 +156,7 @@ export function UploadDropzone({
     <BlurFade>
       <div className="space-y-6">
         <div className="max-w-2xl space-y-2">
-          <h1 className="text-2xl sm:text-3xl font-semibold tracking-[-0.025em] text-ink">
+          <h1 className="text-2xl sm:text-3xl font-medium tracking-[-0.025em] text-ink">
             Profile and clean datasets in the cloud
           </h1>
           <p className="text-base text-ink-muted leading-relaxed">
@@ -175,7 +175,7 @@ export function UploadDropzone({
             className={cn(
               "relative flex flex-col items-center justify-center px-6 py-10 sm:py-12 text-center transition-[background-color,border-color] duration-150",
               dragging
-                ? "bg-accent-soft/75 border-b border-accent/40"
+                ? "bg-surface-muted border-b border-ink"
                 : "border-b border-border",
             )}
           >
@@ -203,9 +203,9 @@ export function UploadDropzone({
 
             <div
               className={cn(
-                "mb-4 flex h-12 w-12 items-center justify-center rounded-xl border transition-colors",
+                "mb-4 flex h-12 w-12 items-center justify-center rounded-none border transition-colors",
                 dragging
-                  ? "border-accent/40 bg-accent-soft text-accent-text"
+                  ? "border-ink bg-surface-muted text-ink"
                   : "border-border bg-surface-solid text-ink-muted",
               )}
             >
@@ -332,15 +332,15 @@ export function UploadDropzone({
           )}
 
           {skippedFiles.length > 0 && (
-            <div className="border-b border-border bg-warning-soft/70 px-5 py-3 sm:px-6">
-              <div className="flex items-start gap-2 text-xs text-warning-text">
+            <div className="border-b border-border bg-surface-muted px-5 py-3 sm:px-6">
+              <div className="flex items-start gap-2 text-xs text-ink">
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <div className="space-y-1">
                   <p className="font-medium">
                     Skipped {formatCount(skippedFiles.length)}{" "}
                     {skippedFiles.length === 1 ? "item" : "items"}
                   </p>
-                  <p className="text-warning-text/90">
+                  <p className="text-ink/90">
                     {skippedFiles
                       .slice(0, 4)
                       .map((s) => `${s.rawPath} (${s.reason.replace(/_/g, " ")})`)
@@ -371,11 +371,11 @@ export function UploadDropzone({
                   onChange={(e) => onDatasetNameChange(e.target.value)}
                   placeholder="e.g. q4-orders-warehouse-export"
                   disabled={submitting}
-                  className="min-h-11 sm:min-h-10 w-full rounded-lg border border-border-strong bg-surface-solid px-3.5 text-sm text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:outline-none"
+                  className="min-h-11 sm:min-h-10 w-full rounded-none border border-border-strong bg-surface-solid px-3.5 text-sm text-ink placeholder:text-ink-muted/70 transition-colors focus:border-accent focus:outline-none"
                 />
               </div>
 
-              <div className="flex items-start justify-between gap-4 sm:max-w-lg rounded-xl bg-surface-muted/55 px-3.5 py-3">
+              <div className="flex items-start justify-between gap-4 sm:max-w-lg rounded-none bg-surface-muted/55 px-3.5 py-3">
                 <div className="space-y-0.5">
                   <label
                     htmlFor="cleaning-mode-switch"
@@ -404,15 +404,15 @@ export function UploadDropzone({
             </div>
 
             <div className="flex flex-col items-stretch sm:items-end gap-2">
-              <Button
+              <RollButton
+                variant="primary"
                 size="lg"
                 onClick={onSubmit}
                 disabled={!canSubmit}
                 className="w-full sm:w-auto"
               >
-                <CloudUpload className="h-4 w-4" aria-hidden="true" />
-                {submitting ? "Initializing job…" : "Upload & Profile in Cloud"}
-              </Button>
+                {submitting ? "Initializing job…" : "Upload & Profile"}
+              </RollButton>
               <p className="text-xs text-ink-muted text-center sm:text-right">
                 {storageMode === "s3"
                   ? "Direct browser → Amazon S3 multipart PUT"
@@ -426,7 +426,7 @@ export function UploadDropzone({
           {submitError && (
             <div
               role="alert"
-              className="border-t border-danger/20 bg-danger-soft px-5 py-3 text-sm text-danger-text sm:px-6"
+              className="border-t border-ink bg-ink px-5 py-3 text-sm text-canvas sm:px-6"
             >
               {submitError}
             </div>

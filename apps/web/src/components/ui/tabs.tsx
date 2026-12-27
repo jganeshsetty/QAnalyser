@@ -42,7 +42,7 @@ export function TabsList({
     <div
       role="tablist"
       className={cn(
-        "inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-xl border border-border bg-surface-muted/80 p-1",
+        "inline-flex max-w-full items-center gap-0 overflow-x-auto border border-[var(--border-frame)] bg-surface backdrop-blur-md p-0",
         className,
       )}
       {...props}
@@ -75,10 +75,10 @@ export function TabsTrigger({
         onClick?.(e);
       }}
       className={cn(
-        "inline-flex min-h-10 sm:min-h-8 items-center gap-2 whitespace-nowrap rounded-lg px-3.5 py-1.5 text-sm font-medium transition-[background-color,color,box-shadow] duration-150 ease-out",
+        "inline-flex min-h-10 sm:min-h-9 items-center gap-2 whitespace-nowrap border-r border-[var(--border-frame)] last:border-r-0 px-4 py-1.5 font-mono text-[11px] uppercase tracking-[0.06em] transition-colors duration-150 ease-out",
         isActive
-          ? "bg-surface-solid text-ink shadow-[0_1px_2px_rgba(17,24,28,0.08)]"
-          : "text-ink-muted hover:text-ink",
+          ? "bg-ink text-canvas font-medium"
+          : "bg-transparent text-ink-muted hover:text-ink hover:bg-surface-solid",
         className,
       )}
       {...props}
@@ -96,7 +96,7 @@ export function TabsContent({ value, className, ...props }: TabsContentProps) {
   return (
     <div
       role="tabpanel"
-      className={cn("mt-4 focus-visible:outline-none", className)}
+      className={cn("mt-5 focus-visible:outline-none", className)}
       {...props}
     />
   );

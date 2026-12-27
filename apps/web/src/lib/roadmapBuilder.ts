@@ -1,0 +1,676 @@
+import type {
+  AppliedRuleAudit,
+  CleaningRule,
+  ColumnDiffSummary,
+  ComplianceAuditReport,
+  DatasetFingerprint,
+  JobEvent,
+  JobStatus,
+  JobSummary,
+} from "@qanalysis/contracts";
+import { formatBytes, formatCount } from "./format";
+import { mapOpToLearnTopicId } from "./learningCatalog";
+
+export type RoadmapNodeId =
+  | "upload"
+  | "profile"
+  | "plan"
+  | "structure"
+  | "hygiene"
+  | "types"
+  | "math_recovery"
+  | "verify_ready";
+
+export type RoadmapNodeState = "done" | "active" | "paused" | "pending" | "failed";
+
+export interface RoadmapReceipt {
+  id: string;
+  label: string;
+  detail: string;
+  rowsLabel?: string;
+  tone?: "neutral" | "success" | "accent" | "warning";
+  learnTopicId: string;
+}
+
+export interface RoadmapNode {
+  id: RoadmapNodeId;
+  stepNumber: number;
+  title: string;
+  shortSubtitle: string;
+  state: RoadmapNodeState;
+  headlineMetric: string | null;
+  learnTopicId: string;
+  receipts: RoadmapReceipt[];
+}
+
+export interface UncompressedSavingsInfo {
+  uncompressedBytes: number;
+  uncompressedLabel: string;
+  ratioVsRaw: number;
+}
+
+export interface PlainEnglishBullet {
+  id: string;
+  category: string;
+  text: string;
+  metricBadge?: string;
+  learnTopicId: string;
+  tone: "success" | "accent" | "neutral" | "warning";
+}
+
+function opToNodeId(op: string): RoadmapNodeId {
+  switch (op) {
+    case "drop_empty_rows":
+    case "drop_column":
+    case "rename_column":
+      return "structure";
+    case "trim_whitespace":
+    case "normalize_disguised_nulls":
+    case "standardize_case":
+    case "cluster_categories_key_collision":
+      return "hygiene";
+    case "cast_type":
+    case "normalize_date_format":
+      return "types";
+    case "recover_algebraic":
+    case "recover_functional_dep":
+    case "flag_outliers_iqr":
+    case "clip_outliers_iqr":
+    case "filter_outlier_iqr":
+    case "resolve_invalid_values":
+    case "impute_missing":
+      return "math_recovery";
+    case "drop_exact_duplicates":
+    case "deduplicate_by_keys":
+    case "mask_pii":
+    case "scale_numeric":
+    case "bin_numeric":
+    case "encode_onehot":
+    default:
+      return "verify_ready";
+  }
+}
+
+export function getRuleTargetLabel(rule: CleaningRule): string | null {
+  if ("column" in rule) return rule.column;
+  if (rule.op === "recover_functional_dep") {
+    return `${rule.determinant} → ${rule.dependent}`;
+  }
+  if (rule.op === "recover_algebraic") {
+    const sym = rule.relation === "multiply" ? "×" : "+";
+    return `${rule.colA} ${sym} ${rule.colB} = ${rule.colC}`;
+  }
+  if (rule.op === "deduplicate_by_keys") return rule.keys.join(", ");
+  if (rule.op === "drop_exact_duplicates") {
+    return rule.columns.length > 0 ? rule.columns.join(", ") : "all columns";
+  }
+  return null;
+}
+
+/**
+ * Parse uncompressed ZIP byte size from existing AWS event logs
+ * (e.g. "Verified ZIP 'archive (3).zip': 1 tabular file(s), 1.1 MiB uncompressed.").
+ */
+export function extractUncompressedSavings(
+  events: JobEvent[],
+  outputParquetBytes: number | null | undefined,
+  compressedUploadBytes: number,
+): UncompressedSavingsInfo | null {
+  if (!outputParquetBytes || outputParquetBytes <= 0) return null;
+  for (const ev of events) {
+    const match = ev.message.match(/([\d,.]+)\s*(B|KiB|MiB|GiB|KB|MB|GB)\s+uncompressed/i);
+    if (!match || !match[1] || !match[2]) continue;
+    const val = Number.parseFloat(match[1].replace(/,/g, ""));
+    if (!Number.isFinite(val) || val <= 0) continue;
+    const unit = match[2].toLowerCase();
+    const mult =
+      unit === "gib"
+        ? 1024 ** 3
+        : unit === "mib"
+          ? 1024 ** 2
+          : unit === "kib"
+            ? 1024
+            : unit === "gb"
+              ? 1000 ** 3
+              : unit === "mb"
+                ? 1000 ** 2
+                : unit === "kb"
+                  ? 1000
+                  : 1;
+    const uncompressedBytes = Math.round(val * mult);
+    if (uncompressedBytes <= compressedUploadBytes * 1.15) return null;
+    return {
+      uncompressedBytes,
+      uncompressedLabel: `${match[1]} ${match[2]}`,
+      ratioVsRaw: uncompressedBytes / outputParquetBytes,
+    };
+  }
+  return null;
+}
+
+/** Fix the stale "8/8" summary text printed before bundle_zip_integrity was appended. */
+export function syncComplianceSummaryGates(
+  summary: string,
+  gatesPassed: number,
+  totalGates: number,
+): string {
+  return summary.replace(
+    /Verification gates passed:\s*\d+\s*\/\s*\d+\./i,
+    `Verification gates passed: ${gatesPassed}/${totalGates}.`,
+  );
+}
+
+/** Detect the best matching Study Card topic from live AWS job status & events. */
+export function detectActiveLearnTopicId(
+  job: JobSummary,
+  events: JobEvent[],
+): string {
+  if (job.status === "created" || job.status === "uploading") {
+    return "upload_streaming";
+  }
+  const recent = [...events].reverse().slice(0, 8);
+  for (const ev of recent) {
+    const msg = ev.message.toLowerCase();
+    if (msg.includes("recover_algebraic")) return "algebraic_recovery";
+    if (msg.includes("recover_functional_dep")) return "functional_dependency";
+    if (msg.includes("cluster_categories_key_collision")) return "key_collision_clustering";
+    if (msg.includes("normalize_disguised_nulls")) return "disguised_nulls";
+    if (msg.includes("normalize_date_format")) return "date_iso_standardization";
+    if (msg.includes("flag_outliers_iqr") || msg.includes("clip_outliers_iqr")) return "iqr_outliers";
+    if (msg.includes("impute_missing") || msg.includes("imputation")) return "missingness_imputation";
+    if (msg.includes("mask_pii") || msg.includes("pii")) return "pii_luhn_hashing";
+    if (msg.includes("duplicate") || msg.includes("dedup")) return "deduplication";
+    if (msg.includes("cast_type")) return "safe_type_casting";
+    if (msg.includes("rename_column")) return "header_normalization";
+    if (msg.includes("trim_whitespace")) return "whitespace_unicode";
+    if (msg.includes("parquet") || msg.includes("zstd")) return "zstd_parquet";
+  }
+  if (job.status === "profiling") return "profiling_overview";
+  if (job.status === "planning" || job.status === "awaiting_review") return "disguised_nulls";
+  if (job.status === "cleaning") return "algebraic_recovery";
+  if (job.status === "verifying" || job.status === "completed") return "zstd_parquet";
+  return "profiling_overview";
+}
+
+function receiptFromApplied(r: AppliedRuleAudit): RoadmapReceipt {
+  const tone: RoadmapReceipt["tone"] = !r.applied
+    ? "neutral"
+    : r.rowsAffected > 0
+      ? "success"
+      : "accent";
+  return {
+    id: r.ruleId,
+    label: r.column ? `${r.op} · ${r.column}` : r.op,
+    detail: r.skippedReason ?? r.rationale,
+    rowsLabel: r.applied
+      ? r.rowsAffected > 0
+        ? `${formatCount(r.rowsAffected)} rows`
+        : "0 rows"
+      : "Skipped",
+    tone,
+    learnTopicId: mapOpToLearnTopicId(r.op),
+  };
+}
+
+function stageIndexForStatus(status: JobStatus): number {
+  switch (status) {
+    case "created":
+    case "uploading":
+      return 0;
+    case "profiling":
+      return 1;
+    case "planning":
+    case "awaiting_review":
+      return 2;
+    case "cleaning":
+      return 5;
+    case "verifying":
+      return 7;
+    case "completed":
+      return 8;
+    default:
+      return -1;
+  }
+}
+
+export function buildCleaningRoadmap(params: {
+  job: JobSummary;
+  events: JobEvent[];
+  fingerprint: DatasetFingerprint | null;
+  rules: CleaningRule[] | null;
+  audit: ComplianceAuditReport | null;
+}): RoadmapNode[] {
+  const { job, events, fingerprint, rules, audit } = params;
+  const stageIdx = stageIndexForStatus(job.status);
+  const isDone = job.status === "completed";
+  const isFailed = job.status === "failed";
+
+  const nodeState = (idx: number): RoadmapNodeState => {
+    if (isDone) return "done";
+    if (isFailed) {
+      if (idx < Math.max(1, job.stageProgress / 12.5)) return "done";
+      if (idx === Math.min(7, Math.floor(job.stageProgress / 12.5))) return "failed";
+      return "pending";
+    }
+    if (job.status === "cancelled" || job.status === "expired") {
+      return idx === 0 && job.uploadedFiles === job.totalFiles ? "done" : "pending";
+    }
+    if (idx < stageIdx) return "done";
+    if (idx === stageIdx) {
+      return job.status === "awaiting_review" ? "paused" : "active";
+    }
+    // While cleaning, mark structure/hygiene/types/math active smoothly based on events
+    if (job.status === "cleaning" && idx >= 3 && idx <= 6) {
+      if (job.stageProgress >= 25 + (idx - 3) * 10) return "done";
+      return "active";
+    }
+    return "pending";
+  };
+
+  const applied = audit?.appliedRules ?? [];
+  const byNode = new Map<RoadmapNodeId, AppliedRuleAudit[]>();
+  for (const r of applied) {
+    const nid = opToNodeId(r.op);
+    const list = byNode.get(nid) ?? [];
+    list.push(r);
+    byNode.set(nid, list);
+  }
+
+  const rulesByNode = new Map<RoadmapNodeId, CleaningRule[]>();
+  for (const r of rules ?? []) {
+    const nid = opToNodeId(r.op);
+    const list = rulesByNode.get(nid) ?? [];
+    list.push(r);
+    rulesByNode.set(nid, list);
+  }
+
+  const uploadReceipts: RoadmapReceipt[] = events
+    .filter((e) => e.stage === "created" || e.message.toLowerCase().includes("uploaded") || e.message.toLowerCase().includes("verified zip"))
+    .slice(-5)
+    .map((e) => ({
+      id: `ev-${e.id}`,
+      label: e.stage,
+      detail: e.message,
+      tone: "accent",
+      learnTopicId: "upload_streaming",
+    }));
+
+  const profileReceipts: RoadmapReceipt[] = [];
+  if (fingerprint) {
+    profileReceipts.push({
+      id: "prof-shape",
+      label: "Unified dataset scan",
+      detail: `${formatCount(fingerprint.unifiedRowCount)} rows × ${formatCount(fingerprint.unifiedColumnCount)} columns profiled${fingerprint.isSampled ? " (250k sketch sample)" : ""}.`,
+      rowsLabel: `Score ${fingerprint.qualityScoreBefore.toFixed(1)}`,
+      tone: "accent",
+      learnTopicId: "profiling_overview",
+    });
+    const disgCols = fingerprint.columns.filter((c) => c.disguisedNullCount > 0);
+    if (disgCols.length > 0) {
+      profileReceipts.push({
+        id: "prof-disg",
+        label: "Disguised null tokens found",
+        detail: disgCols
+          .slice(0, 4)
+          .map(
+            (c) =>
+              `${c.name}: ${c.disguisedNullTokens
+                .slice(0, 3)
+                .map((t) => `"${t.token}" (${formatCount(t.count)})`)
+                .join(", ")}`,
+          )
+          .join(" · "),
+        rowsLabel: `${formatCount(disgCols.reduce((a, c) => a + c.disguisedNullCount, 0))} tokens`,
+        tone: "warning",
+        learnTopicId: "disguised_nulls",
+      });
+    }
+    if (fingerprint.piiColumnCount > 0) {
+      profileReceipts.push({
+        id: "prof-pii",
+        label: "PII regex & Luhn signals",
+        detail: `${fingerprint.piiColumnCount} column(s) flagged (${formatCount(fingerprint.totalPiiMatches)} matches). Zero raw literals exposed.`,
+        tone: "warning",
+        learnTopicId: "pii_luhn_hashing",
+      });
+    }
+  }
+
+  const algCount = (fingerprint?.algebraicInvariants ?? []).length;
+  const fdCount = (fingerprint?.functionalDependencies ?? []).length;
+  const planReceipts: RoadmapReceipt[] = [];
+  if (rules && rules.length > 0) {
+    const enabled = rules.filter((r) => r.enabled).length;
+    planReceipts.push({
+      id: "plan-summary",
+      label: "Whitelisted recipe synthesized",
+      detail: `${enabled} of ${rules.length} validated rule(s) active · zero raw SQL generated.`,
+      rowsLabel: `${enabled} active`,
+      tone: "accent",
+      learnTopicId: "disguised_nulls",
+    });
+    if (algCount > 0 || fdCount > 0) {
+      planReceipts.push({
+        id: "plan-math",
+        label: "Deterministic invariants discovered",
+        detail: `${algCount} algebraic equation(s), ${fdCount} functional lookup(s).`,
+        tone: "success",
+        learnTopicId: "algebraic_recovery",
+      });
+    }
+  }
+
+  const buildReceiptsFor = (nid: RoadmapNodeId, fallbackTopic: string): RoadmapReceipt[] => {
+    const appliedList = byNode.get(nid) ?? [];
+    if (appliedList.length > 0) {
+      return appliedList.map(receiptFromApplied);
+    }
+    const planned = rulesByNode.get(nid) ?? [];
+    return planned.map((r) => ({
+      id: r.id,
+      label: getRuleTargetLabel(r) ? `${r.op} · ${getRuleTargetLabel(r)}` : r.op,
+      detail: r.rationale,
+      rowsLabel: r.enabled
+        ? r.estimatedRowsAffected !== null
+          ? `~${formatCount(r.estimatedRowsAffected)} rows`
+          : "Planned"
+        : "Disabled",
+      tone: r.enabled ? "accent" : "neutral",
+      learnTopicId: mapOpToLearnTopicId(r.op) || fallbackTopic,
+    }));
+  };
+
+  const structReceipts = buildReceiptsFor("structure", "header_normalization");
+  const hygReceipts = buildReceiptsFor("hygiene", "disguised_nulls");
+  const typeReceipts = buildReceiptsFor("types", "safe_type_casting");
+  const mathReceipts = buildReceiptsFor("math_recovery", "algebraic_recovery");
+  const verifyReceipts = buildReceiptsFor("verify_ready", "zstd_parquet");
+
+  if (audit) {
+    const passed = audit.qualityGates.filter((g) => g.passed).length;
+    verifyReceipts.unshift({
+      id: "verify-gates",
+      label: "Post-cleaning quality gates",
+      detail: `${passed}/${audit.qualityGates.length} automated DuckDB checks passed. SHA-256 lineage chain verified.`,
+      rowsLabel: `${passed}/${audit.qualityGates.length} passed`,
+      tone: passed === audit.qualityGates.length ? "success" : "warning",
+      learnTopicId: "zstd_parquet",
+    });
+  }
+
+  const countAffected = (nid: RoadmapNodeId) =>
+    (byNode.get(nid) ?? [])
+      .filter((r) => r.applied && r.rowsAffected > 0)
+      .reduce((acc, r) => acc + r.rowsAffected, 0);
+
+  const mathRecovered = countAffected("math_recovery");
+  const structCount = (byNode.get("structure") ?? rulesByNode.get("structure") ?? []).filter(
+    (r) => ("applied" in r ? r.applied : r.enabled),
+  ).length;
+  const hygAffected = countAffected("hygiene");
+  const typeCount = (byNode.get("types") ?? rulesByNode.get("types") ?? []).filter(
+    (r) => ("applied" in r ? r.applied : r.enabled),
+  ).length;
+
+  return [
+    {
+      id: "upload",
+      stepNumber: 1,
+      title: "Upload",
+      shortSubtitle: "Direct stream to S3",
+      state: nodeState(0),
+      headlineMetric: formatBytes(job.totalBytes),
+      learnTopicId: "upload_streaming",
+      receipts: uploadReceipts,
+    },
+    {
+      id: "profile",
+      stepNumber: 2,
+      title: "Profile",
+      shortSubtitle: "Metadata & PII scan",
+      state: nodeState(1),
+      headlineMetric: fingerprint
+        ? `${formatCount(fingerprint.unifiedRowCount)} rows`
+        : null,
+      learnTopicId: "profiling_overview",
+      receipts: profileReceipts,
+    },
+    {
+      id: "plan",
+      stepNumber: 3,
+      title: "Plan",
+      shortSubtitle: "Whitelisted recipe",
+      state: nodeState(2),
+      headlineMetric: rules ? `${rules.filter((r) => r.enabled).length} active` : null,
+      learnTopicId: algCount > 0 ? "algebraic_recovery" : "disguised_nulls",
+      receipts: planReceipts,
+    },
+    {
+      id: "structure",
+      stepNumber: 4,
+      title: "Headers",
+      shortSubtitle: "Junk & snake_case",
+      state: nodeState(3),
+      headlineMetric: structCount > 0 ? `${structCount} rule${structCount === 1 ? "" : "s"}` : "Clean",
+      learnTopicId: "header_normalization",
+      receipts: structReceipts,
+    },
+    {
+      id: "hygiene",
+      stepNumber: 5,
+      title: "Nulls & Text",
+      shortSubtitle: "Trim, nulls & typos",
+      state: nodeState(4),
+      headlineMetric: hygAffected > 0 ? `${formatCount(hygAffected)} fixed` : "Verified",
+      learnTopicId: "disguised_nulls",
+      receipts: hygReceipts,
+    },
+    {
+      id: "types",
+      stepNumber: 6,
+      title: "Types & Dates",
+      shortSubtitle: "Safe cast & ISO-8601",
+      state: nodeState(5),
+      headlineMetric: typeCount > 0 ? `${typeCount} cast${typeCount === 1 ? "" : "s"}` : "Typed",
+      learnTopicId: "safe_type_casting",
+      receipts: typeReceipts,
+    },
+    {
+      id: "math_recovery",
+      stepNumber: 7,
+      title: "Math & Outliers",
+      shortSubtitle: "Equations, FD & IQR",
+      state: nodeState(6),
+      headlineMetric:
+        mathRecovered > 0 ? `${formatCount(mathRecovered)} cells` : "Checked",
+      learnTopicId: "algebraic_recovery",
+      receipts: mathReceipts,
+    },
+    {
+      id: "verify_ready",
+      stepNumber: 8,
+      title: "Verify & Export",
+      shortSubtitle: "Dedup, Zstd & SHA-256",
+      state: nodeState(7),
+      headlineMetric: audit
+        ? `${audit.qualityGates.filter((g) => g.passed).length}/${audit.qualityGates.length} gates`
+        : null,
+      learnTopicId: "zstd_parquet",
+      receipts: verifyReceipts,
+    },
+  ];
+}
+
+/**
+ * Filter columnDiff operations using executed appliedRules so 0-row no-op rules
+ * are visually distinguished from ops that actually modified the column.
+ */
+export function partitionColumnOperations(
+  diff: ColumnDiffSummary,
+  appliedRules: AppliedRuleAudit[],
+): { activeOps: string[]; noopOps: string[] } {
+  const byColOp = new Map<string, number>();
+  for (const r of appliedRules) {
+    if (!r.applied) continue;
+    const key = `${r.column ?? "*"}::${r.op}`;
+    byColOp.set(key, Math.max(byColOp.get(key) ?? 0, r.rowsAffected));
+  }
+  const activeOps: string[] = [];
+  const noopOps: string[] = [];
+  for (const op of diff.operations) {
+    const affected = byColOp.get(`${diff.column}::${op}`);
+    const isSchemaOp = op === "rename_column" || op === "cast_type" || op === "normalize_date_format";
+    // For recover_algebraic, the rule's target column is colC while nulls may resolve in colA/colB too.
+    const algRan = op === "recover_algebraic" && appliedRules.some((r) => r.op === "recover_algebraic" && r.applied && r.rowsAffected > 0);
+    if (isSchemaOp || algRan || (affected !== undefined && affected > 0)) {
+      activeOps.push(op);
+    } else if (op === "recover_functional_dep" && (affected === 0 || diff.nullsAfter === diff.nullsBefore)) {
+      noopOps.push(op);
+    } else if (affected === 0) {
+      noopOps.push(op);
+    } else {
+      activeOps.push(op);
+    }
+  }
+  return { activeOps, noopOps };
+}
+
+/** Generate crisp human-readable bullets summarizing every meaningful transformation. */
+export function buildPlainEnglishBullets(
+  audit: ComplianceAuditReport,
+  uncompressed: UncompressedSavingsInfo | null,
+): PlainEnglishBullet[] {
+  const bullets: PlainEnglishBullet[] = [];
+  const applied = audit.appliedRules;
+
+  const renames = applied.filter((r) => r.op === "rename_column" && r.applied);
+  if (renames.length > 0) {
+    bullets.push({
+      id: "pe-rename",
+      category: "Headers",
+      text: `Standardized ${formatCount(renames.length)} column header(s) to clean SQL-safe snake_case names without altering any cell values.`,
+      metricBadge: `${renames.length} cols`,
+      learnTopicId: "header_normalization",
+      tone: "accent",
+    });
+  }
+
+  const casts = applied.filter((r) => r.op === "cast_type" && r.applied);
+  if (casts.length > 0) {
+    const cols = casts.map((c) => c.column).filter(Boolean).slice(0, 4).join(", ");
+    bullets.push({
+      id: "pe-cast",
+      category: "Types",
+      text: `Safely typed ${formatCount(casts.length)} column(s) (${cols}${casts.length > 4 ? ", …" : ""}) while keeping decimals exact and preserving leading-zero identifiers as text.`,
+      metricBadge: `${casts.length} typed`,
+      learnTopicId: "safe_type_casting",
+      tone: "accent",
+    });
+  }
+
+  const disg = applied.filter((r) => r.op === "normalize_disguised_nulls" && r.applied && r.rowsAffected > 0);
+  if (disg.length > 0) {
+    const sum = disg.reduce((a, r) => a + r.rowsAffected, 0);
+    bullets.push({
+      id: "pe-disg",
+      category: "Nulls",
+      text: `Converted ${formatCount(sum)} disguised missing placeholders (such as 'N/A', 'ERROR', or blank strings) into true SQL NULLs.`,
+      metricBadge: `${formatCount(sum)} cells`,
+      learnTopicId: "disguised_nulls",
+      tone: "success",
+    });
+  }
+
+  for (const r of applied.filter((x) => x.op === "recover_algebraic" && x.applied && x.rowsAffected > 0)) {
+    bullets.push({
+      id: `pe-alg-${r.ruleId}`,
+      category: "Exact math",
+      text: `Recovered ${formatCount(r.rowsAffected)} missing value(s) using deterministic row math (${r.rationale.replace(/^Deterministically recover missing operands via\s*/i, "").replace(/before statistical imputation\.?$/i, "").trim()}). Zero values were guessed.`,
+      metricBadge: `${formatCount(r.rowsAffected)} recovered`,
+      learnTopicId: "algebraic_recovery",
+      tone: "success",
+    });
+  }
+
+  for (const r of applied.filter((x) => x.op === "recover_functional_dep" && x.applied && x.rowsAffected > 0)) {
+    bullets.push({
+      id: `pe-fd-${r.ruleId}`,
+      category: "Lookup",
+      text: `Recovered ${formatCount(r.rowsAffected)} missing value(s) on ${r.column ?? "column"} using a 100%-pure lookup relationship.`,
+      metricBadge: `${formatCount(r.rowsAffected)} recovered`,
+      learnTopicId: "functional_dependency",
+      tone: "success",
+    });
+  }
+
+  const clusters = applied.filter((r) => r.op === "cluster_categories_key_collision" && r.applied && r.rowsAffected > 0);
+  if (clusters.length > 0) {
+    const sum = clusters.reduce((a, r) => a + r.rowsAffected, 0);
+    bullets.push({
+      id: "pe-cluster",
+      category: "Spelling",
+      text: `Merged ${formatCount(sum)} inconsistent spelling/casing variants into their canonical labels while leaving short uppercase codes untouched.`,
+      metricBadge: `${formatCount(sum)} merged`,
+      learnTopicId: "key_collision_clustering",
+      tone: "success",
+    });
+  }
+
+  const flags = applied.filter((r) => r.op === "flag_outliers_iqr" && r.applied && r.rowsAffected > 0);
+  if (flags.length > 0) {
+    const sum = flags.reduce((a, r) => a + r.rowsAffected, 0);
+    bullets.push({
+      id: "pe-iqr",
+      category: "Outliers",
+      text: `Flagged ${formatCount(sum)} statistical IQR extreme(s) for analyst review without silently capping or deleting legitimate highs.`,
+      metricBadge: `${formatCount(sum)} flagged`,
+      learnTopicId: "iqr_outliers",
+      tone: "warning",
+    });
+  }
+
+  if (audit.metrics.rowsDeduplicated > 0) {
+    bullets.push({
+      id: "pe-dedup",
+      category: "Duplicates",
+      text: `Removed ${formatCount(audit.metrics.rowsDeduplicated)} exact duplicate row(s), retaining ${formatCount(audit.metrics.rowsOutput)} unique records.`,
+      metricBadge: `-${formatCount(audit.metrics.rowsDeduplicated)} rows`,
+      learnTopicId: "deduplication",
+      tone: "success",
+    });
+  } else {
+    bullets.push({
+      id: "pe-dedup-0",
+      category: "Duplicates",
+      text: `Checked all ${formatCount(audit.metrics.rowsOutput)} rows for exact duplicates — none needed removal (100% row retention).`,
+      metricBadge: "0 dups",
+      learnTopicId: "deduplication",
+      tone: "neutral",
+    });
+  }
+
+  if (audit.metrics.piiValuesMasked > 0) {
+    bullets.push({
+      id: "pe-pii",
+      category: "Privacy",
+      text: `Masked ${formatCount(audit.metrics.piiValuesMasked)} verified PII value(s) across ${audit.metrics.piiFieldsDetected} sensitive column(s). Zero raw rows left the cloud.`,
+      metricBadge: `${formatCount(audit.metrics.piiValuesMasked)} masked`,
+      learnTopicId: "pii_luhn_hashing",
+      tone: "success",
+    });
+  }
+
+  const ratioLabel = uncompressed
+    ? `~${uncompressed.ratioVsRaw.toFixed(1)}× smaller than ${uncompressed.uncompressedLabel} raw`
+    : `${audit.metrics.compressionRatio.toFixed(2)}× vs uploaded input`;
+  bullets.push({
+    id: "pe-export",
+    category: "Export",
+    text: `Exported typed Zstd Parquet (${formatBytes(audit.metrics.bytesOutputParquet)}, ${ratioLabel}) sealed with a SHA-256 lineage chain.`,
+    metricBadge: "Zstd Parquet",
+    learnTopicId: "zstd_parquet",
+    tone: "accent",
+  });
+
+  return bullets;
+}

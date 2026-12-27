@@ -2,17 +2,19 @@ import * as React from "react";
 import type {
   ComplianceAuditReport,
   DownloadUrlsResponse,
+  JobEvent,
 } from "@qanalysis/contracts";
 import {
   ArrowRight,
+  BookOpen,
   Check,
   CheckCircle2,
   Copy,
   Download,
   FileJson,
   FileSpreadsheet,
-  FolderArchive,
   Printer,
+  RotateCcw,
   ShieldCheck,
   XCircle,
 } from "lucide-react";
@@ -26,13 +28,26 @@ import {
   formatScore,
   truncateHash,
 } from "../lib/format";
+import { mapOpToLearnTopicId } from "../lib/learningCatalog";
+import {
+  extractUncompressedSavings,
+  partitionColumnOperations,
+  syncComplianceSummaryGates,
+} from "../lib/roadmapBuilder";
+import { PlainEnglishReport } from "./PlainEnglishReport";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
+import { RollButton } from "./ui/roll-button";
 import { Card } from "./ui/card";
+import { Tooltip } from "./ui/tooltip";
 
 export interface AuditReportViewProps {
   audit: ComplianceAuditReport;
   jobToken: string;
+  jobExpiresAt?: string;
+  events?: JobEvent[];
+  onStudyTopic?: (topicId: string) => void;
+  onStartAnother?: () => void;
 }
 
 function CopyHashButton({
@@ -59,12 +74,12 @@ function CopyHashButton({
       type="button"
       onClick={onCopy}
       aria-label={`Copy ${label} SHA-256 hash`}
-      className="no-print inline-flex min-h-9 sm:min-h-7 items-center gap-1 rounded-md border border-border bg-surface-solid px-2 text-xs text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
+      className="no-print inline-flex min-h-9 sm:min-h-7 items-center gap-1 rounded-none border border-border bg-surface-solid px-2 text-xs text-ink-muted transition-colors hover:border-border-strong hover:text-ink"
     >
       {copied ? (
         <>
-          <Check className="h-3 w-3 text-success-text" aria-hidden="true" />
-          <span className="text-success-text">Copied</span>
+          <Check className="h-3 w-3 text-ink" aria-hidden="true" />
+          <span className="text-ink">Copied</span>
         </>
       ) : (
         <>
@@ -76,7 +91,14 @@ function CopyHashButton({
   );
 }
 
-export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
+export function AuditReportView({
+  audit,
+  jobToken,
+  jobExpiresAt,
+  events = [],
+  onStudyTopic,
+  onStartAnother,
+}: AuditReportViewProps) {
   const [downloads, setDownloads] = React.useState<DownloadUrlsResponse | null>(
     null,
   );
@@ -202,22 +224,42 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
       ? (audit.metrics.rowsOutput / audit.metrics.rowsInput) * 100
       : 100;
   const gatesPassed = audit.qualityGates.filter((g) => g.passed).length;
+  const syncedSummary = syncComplianceSummaryGates(
+    audit.complianceSummary,
+    gatesPassed,
+    audit.qualityGates.length,
+  );
+  const uncompressed = extractUncompressedSavings(
+    events,
+    audit.metrics.bytesOutputParquet,
+    audit.metrics.bytesInput,
+  );
 
   const lineageRows = [
-    { label: "Input manifest", hash: audit.lineage.inputManifestSha256 },
-    { label: "Cleaning recipe", hash: audit.lineage.recipeSha256 },
-    { label: "Output Parquet", hash: audit.lineage.outputSha256 },
-    { label: "Lineage chain", hash: audit.lineage.lineageChainSha256 },
+    { label: "Input manifest", hash: audit.lineage.inputManifestSha256, note: null },
+    { label: "Cleaning recipe", hash: audit.lineage.recipeSha256, note: null },
+    {
+      label: "Output manifest",
+      hash: audit.lineage.outputSha256,
+      note: "Combined digest across all output shards. Individual cleaned.parquet SHA-256 appears under Signed Parquet outputs above.",
+    },
+    { label: "Lineage chain", hash: audit.lineage.lineageChainSha256, note: null },
   ];
 
   return (
     <div className="space-y-5">
+      <PlainEnglishReport
+        audit={audit}
+        uncompressed={uncompressed}
+        onStudyTopic={(topicId) => onStudyTopic?.(topicId)}
+      />
+
       {/* Executive Summary & Actions */}
       <Card className="overflow-hidden print-avoid-break">
         <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border p-5 sm:p-6">
           <div className="space-y-1.5 max-w-2xl">
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-xl font-semibold tracking-tight text-ink">
+              <h2 className="text-xl font-medium tracking-tight text-ink">
                 Verification &amp; Compliance Report
               </h2>
               <Badge variant="success">
@@ -226,11 +268,11 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
               </Badge>
             </div>
             <p className="text-sm text-ink-muted leading-relaxed">
-              {audit.complianceSummary}
+              {syncedSummary}
             </p>
             <p className="text-xs text-ink-muted tabular-nums">
-              Generated {formatRelativeTime(audit.generatedAt)} · Expires{" "}
-              {formatRelativeTime(audit.expiresAt)} · Engine{" "}
+              Generated {formatRelativeTime(audit.generatedAt)} · Purges{" "}
+              {formatRelativeTime(jobExpiresAt ?? audit.expiresAt)} (24h S3 failsafe) · Engine{" "}
               <span className="font-mono">{audit.execution.engineVersion}</span>{" "}
               (DuckDB <span className="font-mono">{audit.execution.duckdbVersion}</span>)
               · {formatDuration(audit.execution.durationMs)}
@@ -239,16 +281,17 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
 
           <div className="no-print flex flex-wrap items-center gap-2">
             {audit.bundleFile !== null && (
-              <Button
+              <RollButton
+                variant="primary"
+                size="default"
                 onClick={handleDownloadBundle}
                 disabled={loadingUrls || downloadingKey !== null}
                 className="min-h-11 sm:min-h-9"
               >
-                <FolderArchive className="h-4 w-4" aria-hidden="true" />
                 {downloadingKey === "__bundle"
                   ? "Downloading…"
-                  : "Download Cleaned Folder (.zip)"}
-              </Button>
+                  : "Download Cleaned (.zip)"}
+              </RollButton>
             )}
             {audit.csvFile !== null && (
               <Button
@@ -293,6 +336,16 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
               <Printer className="h-4 w-4" aria-hidden="true" />
               Print / Export PDF
             </Button>
+            {onStartAnother && (
+              <Button
+                variant="ghost"
+                onClick={onStartAnother}
+                className="min-h-11 sm:min-h-9"
+              >
+                <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                Clean another
+              </Button>
+            )}
           </div>
         </div>
 
@@ -319,7 +372,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
         {downloadError && (
           <div
             role="alert"
-            className="no-print border-b border-danger/20 bg-danger-soft px-5 py-2.5 text-xs text-danger-text sm:px-6"
+            className="no-print border-b border-ink bg-ink px-5 py-2.5 text-xs text-canvas sm:px-6"
           >
             {downloadError}
           </div>
@@ -327,9 +380,9 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
 
         {/* Multi-file download list after links are fetched */}
         {downloads && downloads.parquetFiles.length > 0 && (
-          <div className="no-print border-b border-border bg-accent-soft/40 px-5 py-3 sm:px-6">
+          <div className="no-print border-b border-border bg-surface-muted px-5 py-3 sm:px-6">
             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-              <span className="text-xs font-medium text-accent-text">
+              <span className="text-xs font-medium text-ink">
                 Signed Parquet outputs (expire in{" "}
                 {Math.round(downloads.expiresInSeconds / 60)} min)
               </span>
@@ -385,11 +438,11 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
                 className="h-3.5 w-3.5 text-ink-muted shrink-0 self-center"
                 aria-hidden="true"
               />
-              <span className="text-2xl font-semibold text-success-text">
+              <span className="text-2xl font-medium text-ink">
                 {formatScore(audit.metrics.qualityScoreAfter)}
               </span>
             </div>
-            <p className="mt-0.5 text-xs tabular-nums text-success-text">
+            <p className="mt-0.5 text-xs tabular-nums text-ink">
               {deltaPositive ? "+" : ""}
               {audit.metrics.qualityDelta.toFixed(1)} pts
             </p>
@@ -397,7 +450,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
 
           <div className="p-5 sm:p-6">
             <p className="text-xs text-ink-muted">Row retention</p>
-            <p className="mt-1.5 text-2xl font-semibold text-ink tabular-nums">
+            <p className="mt-1.5 text-2xl font-medium text-ink tabular-nums">
               {retentionRate.toFixed(1)}%
             </p>
             <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
@@ -409,18 +462,21 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
 
           <div className="p-5 sm:p-6">
             <p className="text-xs text-ink-muted">Zstd Parquet savings</p>
-            <p className="mt-1.5 text-2xl font-semibold text-ink tabular-nums">
-              {formatRatio(audit.metrics.compressionRatio)}
+            <p className="mt-1.5 text-2xl font-medium text-ink tabular-nums">
+              {uncompressed
+                ? `~${uncompressed.ratioVsRaw.toFixed(1)}×`
+                : formatRatio(audit.metrics.compressionRatio)}
             </p>
             <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
-              {formatBytes(audit.metrics.bytesInput)} →{" "}
-              {formatBytes(audit.metrics.bytesOutputParquet)}
+              {uncompressed
+                ? `${uncompressed.uncompressedLabel} raw → ${formatBytes(audit.metrics.bytesOutputParquet)} (${formatRatio(audit.metrics.compressionRatio)} vs ZIP)`
+                : `${formatBytes(audit.metrics.bytesInput)} → ${formatBytes(audit.metrics.bytesOutputParquet)}`}
             </p>
           </div>
 
           <div className="p-5 sm:p-6">
             <p className="text-xs text-ink-muted">PII protected</p>
-            <p className="mt-1.5 text-2xl font-semibold text-ink tabular-nums">
+            <p className="mt-1.5 text-2xl font-medium text-ink tabular-nums">
               {formatCount(audit.metrics.piiValuesMasked)}
             </p>
             <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
@@ -433,7 +489,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
         {/* Storage & Privacy Guarantee Footer Strip */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border bg-surface-muted/40 px-5 py-3 text-xs text-ink-muted sm:px-6">
           <div className="inline-flex items-center gap-1.5 text-ink">
-            <ShieldCheck className="h-3.5 w-3.5 text-accent-text" aria-hidden="true" />
+            <ShieldCheck className="h-3.5 w-3.5 text-ink" aria-hidden="true" />
             <span>
               Amazon S3 {audit.storagePolicy.storageClass} · 12h active purge (
               {audit.storagePolicy.autoDeleteHours}h S3 fallback) · $
@@ -451,7 +507,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
       {/* Post-Cleaning Quality Gates */}
       <Card className="overflow-hidden print-avoid-break">
         <div className="border-b border-border px-5 py-4 sm:px-6">
-          <h3 className="text-md font-semibold text-ink">
+          <h3 className="text-md font-medium text-ink">
             Post-cleaning quality gates
           </h3>
         </div>
@@ -505,7 +561,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
       {audit.columnDiffs && audit.columnDiffs.length > 0 && (
         <Card className="overflow-hidden print-avoid-break">
           <div className="border-b border-border px-5 py-4 sm:px-6">
-            <h3 className="text-md font-semibold text-ink">
+            <h3 className="text-md font-medium text-ink">
               Before vs. after column diff ({formatCount(audit.columnDiffs.length)})
             </h3>
             <p className="text-xs text-ink-muted">
@@ -536,46 +592,65 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
                       ) : (
                         <>
                           {diff.typeBefore}{" "}
-                          <span className="text-accent-text">→ {diff.typeAfter}</span>
+                          <span className="text-ink">→ {diff.typeAfter}</span>
                         </>
                       )}
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
                       <span className="text-ink-muted">{formatCount(diff.nullsBefore)}</span>{" "}
                       →{" "}
-                      <span className={diff.nullsAfter < diff.nullsBefore ? "text-success-text font-medium" : "text-ink"}>
+                      <span className={diff.nullsAfter < diff.nullsBefore ? "text-ink font-medium" : "text-ink"}>
                         {formatCount(diff.nullsAfter)}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
                       <span className="text-ink-muted">{formatCount(diff.disguisedNullsBefore)}</span>{" "}
                       →{" "}
-                      <span className={diff.disguisedNullsAfter < diff.disguisedNullsBefore ? "text-success-text font-medium" : "text-ink"}>
+                      <span className={diff.disguisedNullsAfter < diff.disguisedNullsBefore ? "text-ink font-medium" : "text-ink"}>
                         {formatCount(diff.disguisedNullsAfter)}
                       </span>
                     </td>
                     <td className="px-3 py-2.5 text-right font-mono text-xs tabular-nums whitespace-nowrap">
                       <span className="text-ink-muted">{formatCount(diff.outliersBefore)}</span>{" "}
                       →{" "}
-                      <span className={diff.outliersAfter < diff.outliersBefore ? "text-success-text font-medium" : "text-ink"}>
+                      <span className={diff.outliersAfter < diff.outliersBefore ? "text-ink font-medium" : "text-ink"}>
                         {formatCount(diff.outliersAfter)}
                       </span>
                     </td>
                     <td className="px-5 py-2.5 sm:px-6">
-                      <div className="flex flex-wrap gap-1">
-                        {diff.operations.length > 0 ? (
-                          diff.operations.map((op) => (
-                            <span
-                              key={op}
-                              className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-ink"
-                            >
-                              {op}
-                            </span>
-                          ))
-                        ) : (
-                          <span className="text-xs text-ink-muted">—</span>
-                        )}
-                      </div>
+                      {(() => {
+                        const { activeOps, noopOps } = partitionColumnOperations(
+                          diff,
+                          audit.appliedRules,
+                        );
+                        if (activeOps.length === 0 && noopOps.length === 0) {
+                          return <span className="text-xs text-ink-muted">—</span>;
+                        }
+                        return (
+                          <div className="flex flex-wrap gap-1">
+                            {activeOps.map((op) => (
+                              <button
+                                key={op}
+                                type="button"
+                                onClick={() => onStudyTopic?.(mapOpToLearnTopicId(op))}
+                                className="rounded bg-surface-muted px-1.5 py-0.5 font-mono text-[11px] text-ink hover:underline"
+                                title="Study this operation"
+                              >
+                                {op}
+                              </button>
+                            ))}
+                            {noopOps.map((op) => (
+                              <span
+                                key={`noop-${op}`}
+                                className="rounded border border-dashed border-border px-1.5 py-0.5 font-mono text-[11px] text-ink-muted/75"
+                                title="Ran with 0 rows affected on this column"
+                              >
+                                {op} (0)
+                              </span>
+                            ))}
+                          </div>
+                        );
+                      })()}
                     </td>
                   </tr>
                 ))}
@@ -588,7 +663,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
       {/* Cryptographic SHA-256 Lineage Chain */}
       <Card className="overflow-hidden print-avoid-break">
         <div className="border-b border-border px-5 py-4 sm:px-6">
-          <h3 className="text-md font-semibold text-ink">
+          <h3 className="text-md font-medium text-ink">
             Cryptographic lineage chain ({audit.lineage.algorithm})
           </h3>
           <p className="text-xs text-ink-muted">
@@ -602,8 +677,15 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
               key={row.label}
               className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 sm:px-6"
             >
-              <dt className="text-sm text-ink-muted min-w-[140px]">
+              <dt className="text-sm text-ink-muted min-w-[140px] flex items-center gap-1.5">
                 {row.label}
+                {row.note && (
+                  <Tooltip content={row.note}>
+                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-none border border-border text-[10px] text-ink-muted">
+                      ?
+                    </span>
+                  </Tooltip>
+                )}
               </dt>
               <dd className="flex flex-1 flex-wrap items-center justify-end gap-2.5 min-w-0">
                 <code className="font-mono text-xs text-ink break-all">
@@ -620,7 +702,7 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
       {audit.appliedRules.length > 0 && (
         <Card className="overflow-hidden print-avoid-break">
           <div className="border-b border-border px-5 py-4 sm:px-6">
-            <h3 className="text-md font-semibold text-ink">
+            <h3 className="text-md font-medium text-ink">
               Executed rules log ({formatCount(audit.appliedRules.length)})
             </h3>
           </div>
@@ -639,7 +721,20 @@ export function AuditReportView({ audit, jobToken }: AuditReportViewProps) {
                 {audit.appliedRules.map((rule) => (
                   <tr key={rule.ruleId}>
                     <td className="px-5 py-2.5 sm:px-6 font-mono text-xs text-ink">
-                      {rule.op}
+                      <div className="flex items-center gap-1.5">
+                        <span>{rule.op}</span>
+                        {onStudyTopic && (
+                          <button
+                            type="button"
+                            onClick={() => onStudyTopic(mapOpToLearnTopicId(rule.op))}
+                            title="Study this technique"
+                            aria-label={`Study ${rule.op}`}
+                            className="no-print text-ink-muted hover:text-ink"
+                          >
+                            <BookOpen className="h-3 w-3" aria-hidden="true" />
+                          </button>
+                        )}
+                      </div>
                     </td>
                     <td className="px-3 py-2.5 font-mono text-xs text-ink-muted">
                       {rule.column ?? "—"}

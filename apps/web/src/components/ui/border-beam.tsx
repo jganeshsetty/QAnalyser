@@ -7,7 +7,7 @@ export interface BorderBeamProps {
 }
 
 /**
- * Subtle hairline moving beam used solely on the active running pipeline stage container.
+ * Crisp monochrome traveling hairline beam on the active running pipeline stage.
  */
 export function BorderBeam({
   active = false,
@@ -20,15 +20,15 @@ export function BorderBeam({
     <div
       aria-hidden="true"
       className={cn(
-        "pointer-events-none absolute inset-0 rounded-[inherit] border border-transparent no-print",
+        "pointer-events-none absolute inset-0 rounded-none border border-transparent no-print",
         "[mask-clip:padding-box,border-box] [mask-composite:intersect] [mask-image:linear-gradient(transparent,transparent),linear-gradient(#000,#000)]",
         className,
       )}
     >
       <div
-        className="absolute aspect-square w-20 bg-gradient-to-l from-[var(--beam-color)] via-[var(--beam-tail)] to-transparent"
+        className="absolute aspect-square w-24 bg-gradient-to-l from-[var(--beam-color)] via-[var(--beam-tail)] to-transparent"
         style={{
-          offsetPath: "rect(0 auto auto 0 round 14px)",
+          offsetPath: "rect(0 auto auto 0 round 0px)",
           offsetRotate: "auto",
           animation: `border-beam-travel ${durationSec}s linear infinite`,
         }}

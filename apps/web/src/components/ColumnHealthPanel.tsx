@@ -122,7 +122,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
         <Card className="overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-4 sm:px-6">
             <div>
-              <h2 className="text-md font-semibold text-ink">
+              <h2 className="text-md font-medium text-ink">
                 Cross-file schema drift
               </h2>
               <p className="text-xs text-ink-muted">
@@ -178,7 +178,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
         <div className="space-y-4 border-b border-border px-5 py-4 sm:px-6">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 className="text-lg font-semibold tracking-tight text-ink">
+              <h2 className="text-lg font-medium tracking-tight text-ink">
                 Column health profile
               </h2>
               <p className="text-xs text-ink-muted tabular-nums">
@@ -205,7 +205,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="Filter columns by name or type…"
                 aria-label="Filter columns"
-                className="min-h-11 sm:min-h-9 w-full rounded-lg border border-border-strong bg-surface-solid pl-9 pr-3 text-sm text-ink placeholder:text-ink-muted/75 focus:border-accent focus:outline-none"
+                className="min-h-11 sm:min-h-9 w-full rounded-none border border-border-strong bg-surface-solid pl-9 pr-3 text-sm text-ink placeholder:text-ink-muted/75 focus:border-accent focus:outline-none"
               />
             </div>
 
@@ -230,9 +230,9 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                     aria-pressed={active}
                     onClick={() => setFilter(key)}
                     className={cn(
-                      "inline-flex min-h-10 sm:min-h-8 items-center gap-1.5 rounded-lg border px-3 text-xs font-medium transition-colors",
+                      "inline-flex min-h-10 sm:min-h-8 items-center gap-1.5 rounded-none border px-3 text-xs font-medium transition-colors",
                       active
-                        ? "border-accent bg-accent-soft text-accent-text"
+                        ? "border-accent bg-surface-muted text-ink"
                         : "border-border bg-surface-solid/60 text-ink-muted hover:text-ink hover:bg-surface-muted",
                     )}
                   >
@@ -257,7 +257,16 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                 <th className="px-3 py-2.5 text-right">Null rate</th>
                 <th className="px-3 py-2.5 text-right">Disguised nulls</th>
                 <th className="px-3 py-2.5 text-right">
-                  {fingerprint.isSampled ? "Distinct (sampled)" : "Distinct"}
+                  <span
+                    className="inline-flex items-center justify-end gap-1"
+                    title={
+                      fingerprint.isSampled
+                        ? "Estimated from a 250k-row Bernoulli sample using HyperLogLog."
+                        : "Computed by the cloud engine using HyperLogLog cardinality sketches (may drift slightly on small columns)."
+                    }
+                  >
+                    {fingerprint.isSampled ? "Distinct (sampled)" : "Distinct (est.)"}
+                  </span>
                 </th>
                 <th className="px-3 py-2.5">PII</th>
                 <th className="px-4 py-2.5 text-right">Risk</th>
@@ -293,7 +302,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                             onClick={() => toggleExpand(col.name)}
                             aria-expanded={isOpen}
                             aria-label={`${isOpen ? "Collapse" : "Expand"} details for ${col.name}`}
-                            className="flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded-md text-ink-muted hover:bg-surface-muted hover:text-ink"
+                            className="flex h-9 w-9 sm:h-7 sm:w-7 items-center justify-center rounded-none text-ink-muted hover:bg-surface-muted hover:text-ink"
                           >
                             {isOpen ? (
                               <ChevronDown className="h-4 w-4" aria-hidden="true" />
@@ -309,11 +318,11 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                               onClick={() => toggleExpand(col.name)}
                               className="text-left group"
                             >
-                              <span className="font-mono text-xs font-medium text-ink group-hover:text-accent-text">
+                              <span className="font-mono text-xs font-medium text-ink group-hover:text-ink">
                                 {col.name}
                               </span>
                               {col.presentInFiles < col.totalFiles && (
-                                <span className="ml-2 text-[11px] text-warning-text tabular-nums">
+                                <span className="ml-2 text-[11px] text-ink tabular-nums">
                                   {col.presentInFiles}/{col.totalFiles} files
                                 </span>
                               )}
@@ -347,7 +356,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                           {col.inferredType}
                           {col.suggestedType &&
                             col.suggestedType !== col.inferredType && (
-                              <span className="text-accent-text">
+                              <span className="text-ink">
                                 {" "}
                                 → {col.suggestedType}
                               </span>
@@ -357,9 +366,9 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                           <span
                             className={cn(
                               col.nullRate >= 0.25
-                                ? "text-danger-text font-medium"
+                                ? "border border-ink bg-ink text-canvas px-1.5 py-0.5 font-medium"
                                 : col.nullRate >= 0.05
-                                  ? "text-warning-text"
+                                  ? "text-ink"
                                   : "text-ink",
                             )}
                           >
@@ -397,7 +406,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                             <div className="grid gap-5 md:grid-cols-2 lg:grid-cols-3 text-xs">
                               {/* Hygiene & Risk Signals */}
                               <div className="space-y-2">
-                                <p className="font-semibold text-ink">
+                                <p className="font-medium text-ink">
                                   Hygiene &amp; flags
                                 </p>
                                 <dl className="grid grid-cols-2 gap-y-1.5 text-ink-muted">
@@ -424,15 +433,15 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                       : "—"}
                                   </dd>
                                   <dt>Domain-invalid values</dt>
-                                  <dd className={cn("text-right tabular-nums", (col.domainInvalidCount ?? 0) > 0 ? "text-danger-text font-medium" : "text-ink")}>
+                                  <dd className={cn("text-right tabular-nums", (col.domainInvalidCount ?? 0) > 0 ? "text-ink underline font-medium" : "text-ink")}>
                                     {formatCount(col.domainInvalidCount ?? 0)}
                                   </dd>
                                   <dt>Clusterable typo variants</dt>
-                                  <dd className={cn("text-right tabular-nums", (col.clusterableVariantCount ?? 0) > 0 ? "text-warning-text font-medium" : "text-ink")}>
+                                  <dd className={cn("text-right tabular-nums", (col.clusterableVariantCount ?? 0) > 0 ? "text-ink font-medium" : "text-ink")}>
                                     {formatCount(col.clusterableVariantCount ?? 0)}
                                   </dd>
                                   <dt>Dominant value share</dt>
-                                  <dd className={cn("text-right tabular-nums", (col.dominantValueShare ?? 0) >= 0.85 ? "text-warning-text font-medium" : "text-ink")}>
+                                  <dd className={cn("text-right tabular-nums", (col.dominantValueShare ?? 0) >= 0.85 ? "text-ink font-medium" : "text-ink")}>
                                     {col.dominantValueShare !== null && col.dominantValueShare !== undefined
                                       ? formatPercent(col.dominantValueShare)
                                       : "—"}
@@ -457,7 +466,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
 
                               {/* Disguised nulls breakdown */}
                               <div className="space-y-2">
-                                <p className="font-semibold text-ink">
+                                <p className="font-medium text-ink">
                                   Disguised null tokens
                                 </p>
                                 {col.disguisedNullTokens.length === 0 ? (
@@ -501,8 +510,8 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                 )}
 
                                 {col.piiSignals.length > 0 && (
-                                  <div className="pt-2 space-y-1.5 border-t border-border/60">
-                                    <p className="font-semibold text-ink">
+                                  <div className="pt-2 space-y-1.5 border-t border-[var(--divider-soft)]">
+                                    <p className="font-medium text-ink">
                                       PII regex counts (no sample values)
                                     </p>
                                     {col.piiSignals.map((sig) => (
@@ -516,7 +525,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                             ({sig.confidence} · {sig.detectedBy.replace(/_/g, " ")})
                                           </span>
                                         </span>
-                                        <span className="tabular-nums text-danger-text font-medium">
+                                        <span className="tabular-nums text-ink font-medium underline">
                                           {formatCount(sig.matchCount)} (
                                           {formatPercent(sig.matchRate)})
                                         </span>
@@ -528,7 +537,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
 
                               {/* Numeric Quantiles & Outliers */}
                               <div className="space-y-2">
-                                <p className="font-semibold text-ink">
+                                <p className="font-medium text-ink">
                                   Distribution &amp; outliers
                                 </p>
                                 {col.numericStats ? (
@@ -561,7 +570,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                         : "—"}
                                     </dd>
                                     <dt>IQR outliers</dt>
-                                    <dd className="text-right text-warning-text font-medium">
+                                    <dd className="text-right text-ink font-medium">
                                       {formatCount(col.numericStats.iqrOutlierCount)}{" "}
                                       ({formatPercent(col.numericStats.iqrOutlierRate)})
                                     </dd>
@@ -579,7 +588,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                                             viewBox={`0 0 ${bins.length * 16} 40`}
                                             role="img"
                                             aria-label={`Histogram of ${col.name} across ${bins.length} bins`}
-                                            className="h-12 w-full rounded-md border border-border/60 bg-surface-solid/60 p-1"
+                                            className="h-12 w-full rounded-none border border-[var(--divider-soft)] bg-surface-solid/60 p-1"
                                           >
                                             {bins.map((bin, idx) => {
                                               const barH = Math.max(2, (bin.count / maxBinCount) * 32);
