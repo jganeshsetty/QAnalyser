@@ -28,6 +28,15 @@ from qengine.aws_db import (
     map_file_row,
     map_job_row,
 )
+from qengine.batch import (
+    CALLBACK_SIGNATURE_HEADER,
+    CALLBACK_TIMESTAMP_HEADER,
+    should_dispatch_to_batch,
+    submit_batch_job,
+    verify_worker_callback,
+    write_batch_job_spec,
+)
+from qengine.cloudfront import sign_cloudfront_download_url
 from qengine.compiler import UnsafeRecipeError
 from qengine.config import EngineSettings
 from qengine.executor import run_execute_job
@@ -635,6 +644,8 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             "activeJobs": job_queue.active_jobs,
             "queuedJobs": job_queue.queued_jobs,
             "maxConcurrentJobs": job_queue.max_concurrent_jobs,
+            "batchEnabled": cfg.batch_enabled,
+            "cloudfrontEnabled": cfg.cloudfront_enabled,
             "memoryLimit": cfg.duckdb_memory_limit,
             "threads": cfg.duckdb_threads,
             "singleThreadCopy": cfg.single_thread_copy,
@@ -706,10 +717,11 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             )
 
         # Pre-flight spill disk admission control:
-        # 1.5x CSV/TSV/JSON, 2.5x Parquet, 4.5x .gz (streams without unzip but expands ~4-5x), 3.5x ZIP estimate
-        # (ZIP exact zip + max_entry + parquet check runs via S3 HTTP Range before download).
+        # Skip local t4g.micro disk check when job routes to AWS Batch Spot (474 GB local NVMe SSD).
+        # Otherwise: 1.5x CSV/TSV/JSON, 2.5x Parquet, 4.5x .gz, 3.5x ZIP estimate.
+        routes_to_batch = should_dispatch_to_batch(cfg, prepared)
         free_bytes = int(get_spill_disk_status(cfg.duckdb_temp_dir).get("freeBytes", 0))
-        if free_bytes > 0 and total_bytes > 0:
+        if not routes_to_batch and free_bytes > 0 and total_bytes > 0:
             def _mult(fmt: str) -> float:
                 if fmt == "gz":
                     return 4.5
@@ -1081,25 +1093,49 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 entries.append(e)
             manifest_sha = sha256_bytes(canonical_json_bytes(entries))
             if store.mark_job_profiling(job_id, manifest_sha, uploaded_files, uploaded_bytes):
-                store.append_event(
-                    job_id,
-                    "profiling",
-                    "info",
-                    f"All {len(all_rows)} file(s) uploaded. Manifest SHA-256 {manifest_sha[:12]}. Starting Pass 1 profiling.",
-                    {"uploadedFiles": uploaded_files, "uploadedBytes": uploaded_bytes},
-                )
-                await job_queue.enqueue(
-                    job_id=job_id,
-                    task_kind="profile",
-                    fn=lambda: _run_profile_and_plan(job_id),
-                    on_queued=lambda pos: store.append_event(
+                manifest_for_route = _manifest_files_from_rows(all_rows)
+                if should_dispatch_to_batch(cfg, manifest_for_route) and isinstance(storage, S3StorageBackend):
+                    spec_key = write_batch_job_spec(
+                        storage,
                         job_id,
-                        "queued",
+                        "profile",
+                        {
+                            "jobId": job_id,
+                            "datasetName": job_row["dataset_name"],
+                            "mode": job_row["mode"],
+                            "artifactPrefix": job_row["artifact_prefix"],
+                            "outputPrefix": job_row["output_prefix"],
+                            "files": [m.model_dump(mode="json") for m in manifest_for_route],
+                        },
+                    )
+                    batch_id = submit_batch_job(cfg, job_id=job_id, task_kind="profile", spec_key=spec_key)
+                    store.append_event(
+                        job_id,
+                        "profiling",
                         "info",
-                        f"Queued behind active job (position {pos}; concurrency {cfg.max_concurrent_jobs}).",
-                        {"queuePosition": pos},
-                    ),
-                )
+                        f"All {len(all_rows)} file(s) uploaded. Manifest SHA-256 {manifest_sha[:12]}. Dispatched Pass 1 to AWS Batch Spot ({batch_id[:12]}).",
+                        {"uploadedFiles": uploaded_files, "uploadedBytes": uploaded_bytes, "batchJobId": batch_id},
+                    )
+                else:
+                    store.append_event(
+                        job_id,
+                        "profiling",
+                        "info",
+                        f"All {len(all_rows)} file(s) uploaded. Manifest SHA-256 {manifest_sha[:12]}. Starting Pass 1 profiling.",
+                        {"uploadedFiles": uploaded_files, "uploadedBytes": uploaded_bytes},
+                    )
+                    await job_queue.enqueue(
+                        job_id=job_id,
+                        task_kind="profile",
+                        fn=lambda: _run_profile_and_plan(job_id),
+                        on_queued=lambda pos: store.append_event(
+                            job_id,
+                            "queued",
+                            "info",
+                            f"Queued behind active job (position {pos}; concurrency {cfg.max_concurrent_jobs}).",
+                            {"queuePosition": pos},
+                        ),
+                    )
                 triggered = True
         else:
             ratio = (
@@ -1215,18 +1251,54 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             f"Approved {enabled_count} enabled cleaning rule(s) ({recipe_sha[:12]}).",
             {"totalRules": len(candidate.rules), "enabledRules": enabled_count},
         )
-        await job_queue.enqueue(
-            job_id=job_id,
-            task_kind="execute",
-            fn=lambda: _run_execute_pipeline(job_id, candidate, fp, source),
-            on_queued=lambda pos: store.append_event(
+        file_rows_exec = [
+            r for r in store.list_job_files(job_id)
+            if not (r["parent_file_id"] if "parent_file_id" in r.keys() else None)
+        ]
+        manifest_exec = _manifest_files_from_rows(file_rows_exec)
+        if should_dispatch_to_batch(cfg, manifest_exec) and isinstance(storage, S3StorageBackend):
+            art_pfx = str(job_row["artifact_prefix"]).rstrip("/")
+            fp_key = sanitize_object_key(f"{art_pfx}/fingerprint.json")
+            rec_key = sanitize_object_key(f"{art_pfx}/recipe.json")
+            storage.put_bytes(fp_json.encode("utf-8"), fp_key, "application/json")
+            storage.put_bytes(json.dumps(recipe_dump, separators=(",", ":")).encode("utf-8"), rec_key, "application/json")
+            spec_key = write_batch_job_spec(
+                storage,
                 job_id,
-                "queued",
+                "execute",
+                {
+                    "jobId": job_id,
+                    "datasetName": job_row["dataset_name"],
+                    "mode": job_row["mode"],
+                    "artifactPrefix": job_row["artifact_prefix"],
+                    "outputPrefix": job_row["output_prefix"],
+                    "plannerSource": source,
+                    "fingerprintKey": fp_key,
+                    "recipeKey": rec_key,
+                    "files": [m.model_dump(mode="json") for m in manifest_exec],
+                },
+            )
+            batch_id = submit_batch_job(cfg, job_id=job_id, task_kind="execute", spec_key=spec_key)
+            store.append_event(
+                job_id,
+                "cleaning",
                 "info",
-                f"Execution queued behind active job (position {pos}).",
-                {"queuePosition": pos},
-            ),
-        )
+                f"Dispatched cleaning execution to AWS Batch Spot ({batch_id[:12]}).",
+                {"batchJobId": batch_id},
+            )
+        else:
+            await job_queue.enqueue(
+                job_id=job_id,
+                task_kind="execute",
+                fn=lambda: _run_execute_pipeline(job_id, candidate, fp, source),
+                on_queued=lambda pos: store.append_event(
+                    job_id,
+                    "queued",
+                    "info",
+                    f"Execution queued behind active job (position {pos}).",
+                    {"queuePosition": pos},
+                ),
+            )
         refreshed = store.get_job_row(job_id)
         assert refreshed is not None
         return {
@@ -1287,6 +1359,20 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             }
 
         assert isinstance(storage, S3StorageBackend)
+
+        def _sign_dl(obj_key: str, fname: str, ctype: str) -> str:
+            if cfg.cloudfront_enabled:
+                return sign_cloudfront_download_url(
+                    domain=cfg.cloudfront_domain,
+                    key_pair_id=cfg.cloudfront_key_pair_id,
+                    private_key_pem=cfg.cloudfront_private_key_pem,
+                    object_key=obj_key,
+                    file_name=fname,
+                    content_type=ctype,
+                    expires_in=DOWNLOAD_URL_TTL_SECONDS,
+                )
+            return storage.presign_get_download(obj_key, fname, ctype, DOWNLOAD_URL_TTL_SECONDS)
+
         mapped = []
         for pf in parquet_files:
             obj_key = str(pf["objectKey"])
@@ -1295,8 +1381,8 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             mapped.append(
                 {
                     **pf,
-                    "downloadUrl": storage.presign_get_download(
-                        obj_key, str(pf["fileName"]), "application/vnd.apache.parquet", DOWNLOAD_URL_TTL_SECONDS
+                    "downloadUrl": _sign_dl(
+                        obj_key, str(pf["fileName"]), "application/vnd.apache.parquet"
                     ),
                 }
             )
@@ -1304,16 +1390,12 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         csv_name = None
         if isinstance(csv_file, dict) and _is_within_prefix(str(csv_file.get("objectKey", "")), f"clean/{job_id}/"):
             csv_name = str(csv_file.get("fileName") or "cleaned.csv")
-            csv_url = storage.presign_get_download(
-                str(csv_file["objectKey"]), csv_name, "text/csv; charset=utf-8", DOWNLOAD_URL_TTL_SECONDS
-            )
+            csv_url = _sign_dl(str(csv_file["objectKey"]), csv_name, "text/csv; charset=utf-8")
         bundle_url = None
         bundle_name = None
         if isinstance(bundle_file, dict) and _is_within_prefix(str(bundle_file.get("objectKey", "")), f"artifacts/{job_id}/"):
             bundle_name = str(bundle_file.get("fileName") or "cleaned-bundle.zip")
-            bundle_url = storage.presign_get_download(
-                str(bundle_file["objectKey"]), bundle_name, "application/zip", DOWNLOAD_URL_TTL_SECONDS
-            )
+            bundle_url = _sign_dl(str(bundle_file["objectKey"]), bundle_name, "application/zip")
         report_name = report_key.rsplit("/", 1)[-1] or "audit-report.json"
         return {
             "jobId": job_id,
@@ -1323,10 +1405,151 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             "csvFileName": csv_name,
             "bundleDownloadUrl": bundle_url,
             "bundleFileName": bundle_name,
-            "auditReportUrl": storage.presign_get_download(
-                report_key, report_name, "application/json", DOWNLOAD_URL_TTL_SECONDS
-            ),
+            "auditReportUrl": _sign_dl(report_key, report_name, "application/json"),
         }
+
+    @app.post("/internal/jobs/{job_id}/worker-callback")
+    async def worker_callback(job_id: str, request: Request) -> dict[str, Any]:
+        if not cfg.worker_callback_secret:
+            raise _error(503, "CALLBACK_DISABLED", "Worker callbacks are not configured")
+        body_bytes = await request.body()
+        ts = request.headers.get(CALLBACK_TIMESTAMP_HEADER, "")
+        sig = request.headers.get(CALLBACK_SIGNATURE_HEADER, "")
+        if not verify_worker_callback(cfg.worker_callback_secret, ts, sig, body_bytes):
+            raise _error(401, "INVALID_CALLBACK_SIGNATURE", "Invalid or expired callback signature")
+        job_row = store.get_job_row(job_id)
+        if not job_row:
+            raise _error(404, "JOB_NOT_FOUND", "Job not found")
+        try:
+            payload = json.loads(body_bytes.decode("utf-8"))
+        except Exception as exc:
+            raise _error(400, "INVALID_JSON", "Callback body must be valid JSON") from exc
+
+        event = str(payload.get("event") or "")
+        store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
+
+        if event == "progress":
+            stage = str(payload.get("stage") or "cleaning")[:32]
+            pct = max(0, min(99, int(payload.get("progress") or 0)))
+            msg = str(payload.get("message") or "Batch worker running")[:500]
+            status = "profiling" if stage == "profiling" else ("verifying" if stage == "verifying" else "cleaning")
+            store.update_job_progress(job_id, status=status, stage_progress=pct)
+            store.append_event(job_id, stage, "info", msg)
+            return {"ok": True}
+
+        if event == "profile_completed":
+            fp_key = str(payload.get("fingerprintKey") or "")
+            rec_key = str(payload.get("recipeKey") or "")
+            if not _is_within_prefix(fp_key, f"artifacts/{job_id}/") or not _is_within_prefix(rec_key, f"artifacts/{job_id}/"):
+                raise _error(400, "INVALID_ARTIFACT_KEY", "Callback artifact key escapes job prefix")
+            fp_bytes = storage.get_bytes(fp_key, max_bytes=16 * 1024 * 1024)
+            rec_bytes = storage.get_bytes(rec_key, max_bytes=16 * 1024 * 1024)
+            fp = DatasetFingerprint.model_validate_json(fp_bytes)
+            recipe = CleaningRecipe.model_validate_json(rec_bytes)
+            fp_json = json.dumps(fp.model_dump(by_alias=True, mode="json"), separators=(",", ":"))
+            recipe_dump = recipe.model_dump(by_alias=True, mode="json")
+            recipe_sha = sha256_bytes(canonical_json_bytes(recipe_dump))
+            is_auto = job_row["mode"] == "auto_apply"
+            store.save_fingerprint(
+                job_id,
+                fingerprint_json=fp_json,
+                byte_size=len(fp_json.encode("utf-8")),
+                column_count=fp.unified_column_count,
+                drift_count=len(fp.schema_drift),
+                pii_column_count=fp.pii_column_count,
+                quality_score_before=fp.quality_score_before,
+                anomalies_caught=fp.anomalies_count,
+                rows_input=fp.unified_row_count,
+            )
+            store.save_recipe(
+                job_id,
+                recipe_json=json.dumps(recipe_dump, separators=(",", ":")),
+                recipe_sha256=recipe_sha,
+                source="deterministic_fallback",
+                approved=is_auto,
+                next_status="cleaning" if is_auto else "awaiting_review",
+                next_progress=45 if is_auto else 40,
+            )
+            if is_auto and cfg.batch_enabled:
+                file_rows_auto = [
+                    r for r in store.list_job_files(job_id)
+                    if not (r["parent_file_id"] if "parent_file_id" in r.keys() else None)
+                ]
+                manifest_auto = _manifest_files_from_rows(file_rows_auto)
+                spec_key = write_batch_job_spec(
+                    storage,
+                    job_id,
+                    "execute",
+                    {
+                        "jobId": job_id,
+                        "datasetName": job_row["dataset_name"],
+                        "mode": job_row["mode"],
+                        "artifactPrefix": job_row["artifact_prefix"],
+                        "outputPrefix": job_row["output_prefix"],
+                        "plannerSource": "deterministic_fallback",
+                        "fingerprintKey": fp_key,
+                        "recipeKey": rec_key,
+                        "files": [m.model_dump(mode="json") for m in manifest_auto],
+                    },
+                )
+                batch_id = submit_batch_job(cfg, job_id=job_id, task_kind="execute", spec_key=spec_key)
+                store.append_event(
+                    job_id,
+                    "cleaning",
+                    "info",
+                    f"Auto-applying {len(recipe.rules)} rule(s) on AWS Batch Spot ({batch_id[:12]}).",
+                    {"batchJobId": batch_id},
+                )
+            else:
+                store.append_event(
+                    job_id,
+                    "awaiting_review",
+                    "info",
+                    f"Ready for review: {len(recipe.rules)} proposed cleaning rule(s) ({recipe_sha[:12]}).",
+                )
+            return {"ok": True}
+
+        if event == "execute_completed":
+            report_key = str(payload.get("reportObjectKey") or "")
+            if not _is_within_prefix(report_key, f"artifacts/{job_id}/"):
+                raise _error(400, "INVALID_ARTIFACT_KEY", "Report key escapes job prefix")
+            audit_bytes = storage.get_bytes(report_key, max_bytes=16 * 1024 * 1024)
+            audit_obj = json.loads(audit_bytes.decode("utf-8"))
+            metrics = audit_obj.get("metrics") or {}
+            lineage = audit_obj.get("lineage") or {}
+            parquet_manifest = json.dumps(audit_obj.get("outputFiles", []), separators=(",", ":"))
+            store.save_audit_completed(
+                job_id,
+                audit_json=json.dumps(audit_obj, separators=(",", ":")),
+                input_manifest_sha256=str(lineage.get("inputManifestSha256") or ""),
+                recipe_sha256=str(lineage.get("recipeSha256") or ""),
+                output_sha256=str(lineage.get("outputSha256") or ""),
+                report_object_key=report_key,
+                parquet_manifest_json=parquet_manifest,
+                quality_score_before=float(metrics.get("qualityScoreBefore") or 0.0),
+                quality_score_after=float(metrics.get("qualityScoreAfter") or 0.0),
+                pii_fields_detected=int(metrics.get("piiFieldsDetected") or 0),
+                pii_values_masked=int(metrics.get("piiValuesMasked") or 0),
+                rows_input=int(metrics.get("rowsInput") or 0),
+                rows_output=int(metrics.get("rowsOutput") or 0),
+                rows_deduplicated=int(metrics.get("rowsDeduplicated") or 0),
+                output_parquet_bytes=int(metrics.get("bytesOutputParquet") or 0),
+            )
+            store.append_event(
+                job_id,
+                "completed",
+                "info",
+                f"Batch cleaning complete. Quality {float(metrics.get('qualityScoreBefore') or 0):.1f} -> {float(metrics.get('qualityScoreAfter') or 0):.1f}.",
+            )
+            return {"ok": True}
+
+        if event == "failed":
+            err_code = str(payload.get("errorCode") or "BATCH_FAILED")[:64]
+            err_msg = str(payload.get("errorMessage") or "Batch worker failed.")[:240]
+            store.mark_job_failed(job_id, err_code, err_msg)
+            return {"ok": True}
+
+        raise _error(400, "UNKNOWN_CALLBACK_EVENT", f"Unsupported callback event: {event!r}")
 
     @app.get("/api/jobs/{job_id}/downloads/local/{encoded_key}")
     def download_local_artifact(job_id: str, encoded_key: str, request: Request) -> FileResponse:

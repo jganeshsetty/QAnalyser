@@ -202,6 +202,18 @@ def _parse_positive_int(raw: str, default: int, name: str) -> int:
     return value
 
 
+def _load_pem_from_env(pem_var: str, path_var: str) -> str:
+    raw_pem = os.getenv(pem_var, "").strip()
+    if raw_pem:
+        return raw_pem.replace("\\n", "\n")
+    pem_path = os.getenv(path_var, "").strip()
+    if pem_path:
+        p = Path(pem_path)
+        if p.is_file():
+            return p.read_text(encoding="utf-8").strip()
+    return ""
+
+
 def _default_temp_dir() -> str:
     """Use /tmp/spill inside Linux containers, system temp dir elsewhere (e.g., Windows dev)."""
     env_tmp = os.getenv("TMPDIR", "").strip()
@@ -243,6 +255,24 @@ class EngineSettings:
     engine_version: str = "0.2.0"
     max_object_expiry_hours: int = 12
     fingerprint_max_bytes: int = 24_000
+    # Phase 3 opt-in AWS Batch Spot (r7gd.2xlarge ARM64) & CloudFront signed downloads.
+    # All empty/disabled by default so t4g.micro runs locally until explicitly configured.
+    batch_job_queue: str = ""
+    batch_job_definition: str = ""
+    batch_dispatch_threshold_bytes: int = 1024 * 1024 * 1024
+    worker_callback_base_url: str = ""
+    worker_callback_secret: str = ""
+    cloudfront_domain: str = ""
+    cloudfront_key_pair_id: str = ""
+    cloudfront_private_key_pem: str = ""
+
+    @property
+    def batch_enabled(self) -> bool:
+        return bool(self.batch_job_queue and self.batch_job_definition and self.worker_callback_secret)
+
+    @property
+    def cloudfront_enabled(self) -> bool:
+        return bool(self.cloudfront_domain and self.cloudfront_key_pair_id and self.cloudfront_private_key_pem)
 
     @classmethod
     def from_env(cls) -> EngineSettings:
@@ -308,6 +338,26 @@ class EngineSettings:
                 os.getenv("LLM_MAX_FINGERPRINT_BYTES", "24000"),
                 24_000,
                 "LLM_MAX_FINGERPRINT_BYTES",
+            ),
+            batch_job_queue=os.getenv("BATCH_JOB_QUEUE", "").strip(),
+            batch_job_definition=os.getenv("BATCH_JOB_DEFINITION", "").strip(),
+            batch_dispatch_threshold_bytes=_parse_positive_int(
+                os.getenv("BATCH_DISPATCH_THRESHOLD_BYTES", str(1024 * 1024 * 1024)),
+                1024 * 1024 * 1024,
+                "BATCH_DISPATCH_THRESHOLD_BYTES",
+            ),
+            worker_callback_base_url=os.getenv("WORKER_CALLBACK_BASE_URL", "").strip().rstrip("/"),
+            worker_callback_secret=os.getenv("WORKER_CALLBACK_SECRET", "").strip(),
+            cloudfront_domain=(
+                os.getenv("CLOUDFRONT_DOMAIN", "")
+                .strip()
+                .removeprefix("https://")
+                .removeprefix("http://")
+                .rstrip("/")
+            ),
+            cloudfront_key_pair_id=os.getenv("CLOUDFRONT_KEY_PAIR_ID", "").strip(),
+            cloudfront_private_key_pem=_load_pem_from_env(
+                "CLOUDFRONT_PRIVATE_KEY_PEM", "CLOUDFRONT_PRIVATE_KEY_PATH"
             ),
         )
 

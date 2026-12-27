@@ -117,6 +117,12 @@ class LocalStorageBackend:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
 
+    def get_bytes(self, object_key: str, max_bytes: int = 32 * 1024 * 1024) -> bytes:
+        src = self.resolve_path(object_key)
+        if src.stat().st_size > max_bytes:
+            raise ValueError(f"Object exceeds max_bytes limit ({max_bytes}): {object_key!r}")
+        return src.read_bytes()
+
     def configure_duckdb(self, conn: duckdb.DuckDBPyConnection) -> None:
         del conn
 
@@ -180,6 +186,18 @@ class S3StorageBackend:
             Body=data,
             ContentType=content_type,
         )
+
+    def get_bytes(self, object_key: str, max_bytes: int = 32 * 1024 * 1024) -> bytes:
+        clean_key = sanitize_object_key(object_key)
+        resp = self._client.get_object(Bucket=self.bucket, Key=clean_key)
+        body = resp["Body"]
+        try:
+            data = body.read(max_bytes + 1)
+        finally:
+            body.close()
+        if len(data) > max_bytes:
+            raise ValueError(f"Object exceeds max_bytes limit ({max_bytes}): {clean_key!r}")
+        return data
 
     def head_object(self, object_key: str) -> dict[str, int | str] | None:
         from botocore.exceptions import ClientError

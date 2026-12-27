@@ -120,6 +120,62 @@ def run_local(
     return 0
 
 
+def pack_parquet_all_varchar(*, input_path: Path, output_path: Path, row_group_bytes: str = "128MB") -> int:
+    """Convert raw CSV/TSV (file or folder) to Zstd Parquet with all_varchar=true.
+
+    Preserves leading zeros, mixed date strings, and disguised null tokens intact before upload,
+    cutting 10-100 GB upload sizes ~4x-5x with zero silent type corruption.
+    """
+    import duckdb
+    from qengine.storage import quote_sql_literal
+
+    src = input_path.resolve()
+    targets: list[Path] = []
+    if src.is_file():
+        targets = [src]
+    elif src.is_dir():
+        targets = sorted(
+            p for p in src.rglob("*")
+            if p.is_file() and p.suffix.lower() in (".csv", ".tsv")
+        )
+    if not targets:
+        raise ValueError(f"No .csv or .tsv files found at {src}")
+
+    conn = duckdb.connect(":memory:")
+    conn.execute("SET preserve_insertion_order = false")
+    try:
+        if src.is_file():
+            out_file = output_path.resolve()
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            delim = ", delim='\\t'" if src.suffix.lower() == ".tsv" else ""
+            conn.execute(
+                f"COPY (SELECT * FROM read_csv({quote_sql_literal(src.as_posix())}, "
+                f"header=true, all_varchar=true, null_padding=true, auto_detect=true{delim})) "
+                f"TO {quote_sql_literal(out_file.as_posix())} "
+                f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE_BYTES {quote_sql_literal(row_group_bytes)})"
+            )
+            print(f"Packed {src.name} -> {out_file} ({out_file.stat().st_size:,} bytes)")
+            return 0
+
+        out_dir = output_path.resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for p in targets:
+            rel = p.relative_to(src).with_suffix(".parquet")
+            dest = out_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            delim = ", delim='\\t'" if p.suffix.lower() == ".tsv" else ""
+            conn.execute(
+                f"COPY (SELECT * FROM read_csv({quote_sql_literal(p.as_posix())}, "
+                f"header=true, all_varchar=true, null_padding=true, auto_detect=true{delim})) "
+                f"TO {quote_sql_literal(dest.as_posix())} "
+                f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE_BYTES {quote_sql_literal(row_group_bytes)})"
+            )
+            print(f"Packed {p.relative_to(src).as_posix()} -> {dest} ({dest.stat().st_size:,} bytes)")
+        return 0
+    finally:
+        conn.close()
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="qengine", description="QAnalysis analytical engine CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -131,6 +187,11 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--job-id", type=str, default=None, help="Optional explicit job ID")
     run_p.add_argument("--recipe", type=Path, default=None, help="Optional JSON CleaningRecipe path")
 
+    pack_p = sub.add_parser("pack-parquet", help="Pack raw CSV/TSV to Zstd Parquet (all_varchar=true) for fast uploads")
+    pack_p.add_argument("--input", type=Path, required=True, help="Raw CSV/TSV file or directory")
+    pack_p.add_argument("--output", type=Path, required=True, help="Output .parquet file or directory")
+    pack_p.add_argument("--row-group-bytes", type=str, default="128MB", help="Target Parquet row group bytes")
+
     args = parser.parse_args(argv)
     if args.command == "run-local":
         return run_local(
@@ -139,6 +200,12 @@ def main(argv: list[str] | None = None) -> int:
             dataset_name=args.dataset_name,
             job_id=args.job_id,
             recipe_path=args.recipe,
+        )
+    if args.command == "pack-parquet":
+        return pack_parquet_all_varchar(
+            input_path=args.input,
+            output_path=args.output,
+            row_group_bytes=args.row_group_bytes,
         )
     return 1
 
