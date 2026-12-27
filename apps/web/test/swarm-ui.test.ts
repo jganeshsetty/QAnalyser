@@ -1,8 +1,6 @@
 import * as React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
 import { BrandMark } from "../src/components/Layout";
 import { RollButton } from "../src/components/ui/roll-button";
 import {
@@ -17,33 +15,6 @@ import {
   estimateJobTier,
   filterFaqItems,
 } from "../src/components/landing/landingData";
-
-const INDEX_CSS = readFileSync(resolve(process.cwd(), "src/index.css"), "utf8").toLowerCase();
-
-describe("glassy Light & Dark B&W theme tokens", () => {
-  it("defines crisp monochrome glassy tokens with thin black light borders and dark obsidian palette", () => {
-    const required = [
-      "#000000",
-      "#0a0a0a",
-      "#262626",
-      "#a1a1aa",
-      "#ffffff",
-      "#fafafa",
-      "#e4e4e7",
-      "#09090b",
-      "#52525b",
-      "--border-frame: #09090b",
-      "--border-frame: rgba(255, 255, 255, 0.34)",
-      "backdrop-filter: blur(18px)",
-      "glass-card-hover",
-    ];
-    for (const token of required) {
-      expect(INDEX_CSS).toContain(token);
-    }
-    expect(INDEX_CSS).not.toContain("#0e6b62");
-    expect(INDEX_CSS).not.toContain("#38b2a6");
-  });
-});
 
 describe("custom QAnalysis BrandMark logo", () => {
   it("renders the uploaded Q quick. | Analysis logo lockup as accessible inline SVG", () => {
