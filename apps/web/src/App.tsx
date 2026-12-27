@@ -693,6 +693,8 @@ export function App() {
                             source={jobDetail.recipe.source}
                             llmModel={jobDetail.recipe.llmModel}
                             rules={draftRules}
+                            estimatedRows={jobDetail.fingerprint?.unifiedRowCount ?? jobDetail.job.rowsInput}
+                            inputBytes={jobDetail.job.totalBytes}
                             editable={
                               jobDetail.job.status === "awaiting_review" &&
                               !jobDetail.recipe.approved

@@ -28,11 +28,13 @@ from qengine.models import (
     PiiType,
     PrivacyGuarantee,
     SchemaDriftEvent,
+    ShapePatternCount,
     utc_now_iso,
 )
 from qengine.pii import (
     PII_PATTERNS,
     detect_column_name_pii_types,
+    duckdb_luhn_sql_expr,
     is_sensitive_identifier_column,
 )
 from qengine.storage import (
@@ -40,6 +42,8 @@ from qengine.storage import (
     S3StorageBackend,
     StorageBackend,
     build_reader_sql,
+    extract_zip_member_streaming,
+    inspect_zip_local,
     materialize_robust_tabular_csv,
     quote_ident_readonly,
     quote_sql_literal,
@@ -365,12 +369,14 @@ def _compact_fingerprint_to_budget(
     for col in raw["columns"]:
         col["disguisedNullTokens"] = col["disguisedNullTokens"][:5]
         col["histogramBins"] = col["histogramBins"][:5]
+        col["shapePatterns"] = col.get("shapePatterns", [])[:3]
         col["riskReasons"] = [r[:100] for r in col["riskReasons"][:3]]
     if len(json.dumps(raw, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) <= max_bytes:
         return DatasetFingerprint.model_validate(raw)
 
     for col in raw["columns"]:
         col["histogramBins"] = []
+        col["shapePatterns"] = []
     raw["fileSummaries"] = raw["fileSummaries"][:25]
     raw["schemaDrift"] = raw["schemaDrift"][:32]
     return DatasetFingerprint.model_validate(raw)
@@ -411,47 +417,89 @@ def _profile_column_pii(
     table_sql: str,
     col_name: str,
     total_rows: int,
+    *,
+    effective_type: str = "VARCHAR",
+    max_length: int | None = None,
+    has_fractional_values: bool = False,
+    min_numeric: float | None = None,
 ) -> list[PiiSignal]:
-    """Run RE2-safe DuckDB regex PII detection (zero matched strings returned)."""
+    """Run RE2-safe, type-aware DuckDB PII detection with Luhn validation (0 raw values returned)."""
     if total_rows <= 0:
         return []
-    qcol = quote_ident_readonly(col_name)
-    as_str = f"CAST({qcol} AS VARCHAR)"
     name_hints = detect_column_name_pii_types(col_name)
 
-    checked_types: list[PiiType] = [
-        "email",
-        "phone",
-        "ssn",
-        "credit_card",
-        "ip_address",
-        "api_key",
-    ]
-    if "date_of_birth" in name_hints:
-        checked_types.append("date_of_birth")
+    # Never run regex PII on floats/decimals, dates, timestamps, or booleans (kills GPS/distance false positives).
+    if effective_type in ("DOUBLE", "DATE", "TIMESTAMP", "BOOLEAN") or has_fractional_values:
+        if "date_of_birth" in name_hints and effective_type in ("DATE", "TIMESTAMP"):
+            return [
+                PiiSignal(
+                    pii_type="date_of_birth",
+                    match_count=0,
+                    match_rate=0.0,
+                    confidence="low",
+                    detected_by="column_name",
+                )
+            ]
+        return []
 
-    cheap_guards: dict[PiiType, str] = {
-        "email": f"(length({as_str}) >= 6 AND contains({as_str}, '@') AND contains({as_str}, '.'))",
-        "phone": (
-            f"(length({as_str}) >= 8 AND (contains({as_str}, '-') OR contains({as_str}, '+') "
-            f"OR contains({as_str}, '.') OR contains({as_str}, ' ')))"
-        ),
-        "ssn": f"(length({as_str}) >= 11 AND contains({as_str}, '-'))",
-        "credit_card": f"(length({as_str}) >= 15)",
-        "ip_address": f"(length({as_str}) >= 7 AND contains({as_str}, '.'))",
-        "date_of_birth": f"(length({as_str}) >= 8 AND (contains({as_str}, '-') OR contains({as_str}, '/')))",
-        "api_key": f"(length({as_str}) >= 15)",
-    }
+    is_bigint = effective_type == "BIGINT"
+    if is_bigint:
+        if min_numeric is not None and min_numeric < 0 and not name_hints:
+            return []
+        checked_types: list[PiiType] = [
+            t for t in ("credit_card", "phone", "ssn")
+            if (t in name_hints or min_numeric is None or min_numeric >= 0)
+        ]
+        if not checked_types:
+            return []
+    else:
+        checked_types = [
+            "email",
+            "phone",
+            "ssn",
+            "credit_card",
+            "ip_address",
+            "api_key",
+        ]
+        if "date_of_birth" in name_hints:
+            checked_types.append("date_of_birth")
 
-    select_parts: list[str] = []
-    params: list[str] = []
-    for ptype in checked_types:
-        guard = cheap_guards[ptype]
-        select_parts.append(
-            f"COUNT(*) FILTER (WHERE CASE WHEN {qcol} IS NOT NULL AND {guard} "
-            f"THEN regexp_matches({as_str}, ?) ELSE FALSE END)::BIGINT"
-        )
-        params.append(PII_PATTERNS[ptype])
+    qcol = quote_ident_readonly(col_name)
+    as_str = f"CAST({qcol} AS VARCHAR)"
+    luhn_sql = duckdb_luhn_sql_expr(as_str)
+
+    if is_bigint:
+        cheap_guards: dict[PiiType, str] = {
+            "credit_card": f"(length({as_str}) BETWEEN 13 AND 19 AND {luhn_sql})",
+            "phone": f"(length({as_str}) = 10)",
+            "ssn": f"(length({as_str}) = 9)",
+        }
+        select_parts: list[str] = []
+        params: list[str] = []
+        for ptype in checked_types:
+            select_parts.append(f"COUNT(*) FILTER (WHERE {qcol} IS NOT NULL AND {cheap_guards[ptype]})::BIGINT")
+    else:
+        cheap_guards = {
+            "email": f"(length({as_str}) >= 6 AND contains({as_str}, '@') AND contains({as_str}, '.'))",
+            "phone": (
+                f"(length({as_str}) >= 8 AND (contains({as_str}, '-') OR contains({as_str}, '+') "
+                f"OR contains({as_str}, '.') OR contains({as_str}, ' ')))"
+            ),
+            "ssn": f"(length({as_str}) >= 11 AND contains({as_str}, '-'))",
+            "credit_card": f"(length({as_str}) BETWEEN 13 AND 23 AND NOT contains({as_str}, '.') AND {luhn_sql})",
+            "ip_address": f"(length({as_str}) >= 7 AND contains({as_str}, '.'))",
+            "date_of_birth": f"(length({as_str}) >= 8 AND (contains({as_str}, '-') OR contains({as_str}, '/')))",
+            "api_key": f"(length({as_str}) >= 15)",
+        }
+        select_parts = []
+        params = []
+        for ptype in checked_types:
+            guard = cheap_guards[ptype]
+            select_parts.append(
+                f"COUNT(*) FILTER (WHERE CASE WHEN {qcol} IS NOT NULL AND {guard} "
+                f"THEN regexp_matches({as_str}, ?) ELSE FALSE END)::BIGINT"
+            )
+            params.append(PII_PATTERNS[ptype])
 
     row = conn.execute(
         f"SELECT {', '.join(select_parts)} FROM {table_sql}",
@@ -459,14 +507,20 @@ def _profile_column_pii(
     ).fetchone()
     assert row is not None
 
+    is_long_prose = (max_length or 0) > 128
     signals: list[PiiSignal] = []
     for ptype, count_raw in zip(checked_types, row):
         match_count = int(count_raw or 0)
         name_hit = ptype in name_hints
+        match_rate = min(1.0, match_count / total_rows)
+        if not name_hit:
+            if is_bigint and match_rate < 0.05:
+                continue
+            if ptype == "phone" and is_long_prose and match_rate < 0.05:
+                continue
         if match_count == 0 and not name_hit:
             continue
 
-        match_rate = min(1.0, match_count / total_rows)
         if match_count > 0 and name_hit:
             detected_by = "regex_and_name"
             confidence = "high"
@@ -488,6 +542,56 @@ def _profile_column_pii(
         )
 
     return signals[:7]
+
+
+def _profile_column_shapes_and_code(
+    conn: duckdb.DuckDBPyConnection,
+    table_sql: str,
+    col_name: str,
+    valid_pred: str,
+    trimmed_expr: str,
+    *,
+    max_length: int | None,
+    valid_count: int,
+    pii_present: bool,
+) -> tuple[list[ShapePatternCount], bool]:
+    """Extract privacy-safe masked shapes (A/a/9, count >= 5, len <= 40) & detect short uppercase codes."""
+    del col_name
+    if pii_present or valid_count < 5 or (max_length or 0) > 40:
+        return [], False
+    shape_sql = (
+        f"regexp_replace(regexp_replace(regexp_replace({trimmed_expr}, '[A-Z]', 'A', 'g'), "
+        "'[a-z]', 'a', 'g'), '[0-9]', '9', 'g')"
+    )
+    rows = conn.execute(
+        f"""
+        SELECT {shape_sql} AS __sh, COUNT(*)::BIGINT AS __c
+        FROM {table_sql}
+        WHERE {valid_pred} AND length({trimmed_expr}) BETWEEN 1 AND 40
+        GROUP BY 1
+        HAVING COUNT(*) >= 5
+        ORDER BY __c DESC, __sh ASC
+        LIMIT 6
+        """
+    ).fetchall()
+    shapes = [ShapePatternCount(pattern=str(r[0])[:40], count=int(r[1])) for r in rows]
+
+    is_short_upper_code = False
+    if (max_length or 0) <= 12:
+        code_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*)::BIGINT,
+                COUNT(*) FILTER (WHERE regexp_matches({trimmed_expr}, '^[A-Z]{{1,4}}$'))::BIGINT
+            FROM {table_sql}
+            WHERE {valid_pred}
+            """
+        ).fetchone()
+        if code_row and int(code_row[0] or 0) >= 5:
+            tot_v, up_v = int(code_row[0]), int(code_row[1] or 0)
+            if (up_v / tot_v) >= 0.50:
+                is_short_upper_code = True
+    return shapes, is_short_upper_code
 
 
 def _batch_numeric_stats_and_histograms(
@@ -972,12 +1076,27 @@ def profile_unified_table(
             ) in batch_parsed:
                 is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
                 is_typed_date = native_type in ("DATE", "TIMESTAMP")
-                del bool_hits, date_hits, trimmed
+                del bool_hits, date_hits
                 effective_type = suggested_type or col_inferred
-                # Skip regex PII scan on already-typed numeric/boolean/date columns (zero false positives, massive speedup).
+
+                numeric_stats, histogram_bins = batched_num_stats.get(col, (None, []))
+                if is_sampled and numeric_stats is not None:
+                    numeric_stats = numeric_stats.model_copy(
+                        update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * sample_scale))}
+                    )
+
                 pii_signals = (
-                    _profile_column_pii(conn, sample_table_sql, col, sample_rows)
-                    if native_type == "VARCHAR"
+                    _profile_column_pii(
+                        conn,
+                        sample_table_sql,
+                        col,
+                        sample_rows,
+                        effective_type=effective_type,
+                        max_length=max_len,
+                        has_fractional_values=(double_hits > int_hits),
+                        min_numeric=(numeric_stats.min if numeric_stats else None),
+                    )
+                    if (native_type == "VARCHAR" or native_type == "BIGINT")
                     else []
                 )
                 if pii_signals:
@@ -989,10 +1108,18 @@ def profile_unified_table(
                     pii_column_count += 1
                     total_pii_matches += sum(s.match_count for s in pii_signals)
 
-                numeric_stats, histogram_bins = batched_num_stats.get(col, (None, []))
-                if is_sampled and numeric_stats is not None:
-                    numeric_stats = numeric_stats.model_copy(
-                        update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * sample_scale))}
+                shape_patterns: list[ShapePatternCount] = []
+                is_short_upper_code = False
+                if effective_type == "VARCHAR" and not pii_signals and (max_len or 0) <= 40:
+                    shape_patterns, is_short_upper_code = _profile_column_shapes_and_code(
+                        conn,
+                        sample_table_sql,
+                        col,
+                        valid_pred,
+                        trimmed,
+                        max_length=max_len,
+                        valid_count=valid_count,
+                        pii_present=bool(pii_signals),
                     )
 
                 domain_invalid_count = 0
@@ -1165,6 +1292,8 @@ def profile_unified_table(
                         is_key_candidate=is_key_candidate,
                         is_empty_or_junk=is_empty_or_junk,
                         has_fractional_values=(double_hits > int_hits),
+                        is_short_upper_code=is_short_upper_code,
+                        shape_patterns=shape_patterns,
                         pii_signals=pii_signals,
                         risk_level=risk_level_map[risk_rank],
                         risk_reasons=risk_reasons,
@@ -1432,6 +1561,32 @@ def _discover_functional_dependencies(
     return found[:24]
 
 
+def _stage_file_to_parquet(
+    conn: duckdb.DuckDBPyConnection,
+    uri: str,
+    file_format: str,
+    staged_pq: Path,
+    *,
+    source_name: str | None = None,
+    single_thread: bool = True,
+    row_group_size: int = 50_000,
+    row_group_size_bytes: str = "16MB",
+) -> None:
+    """Stage CSV/TSV/GZ into local Zstd Parquet once for bounded RAM & zero repeated S3 scans."""
+    reader = build_reader_sql(uri, file_format, all_varchar=True, source_name=source_name)  # type: ignore[arg-type]
+    opts = f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}')"
+    try:
+        with single_thread_copy(conn, enabled=single_thread):
+            conn.execute(f"COPY (SELECT * FROM {reader}) TO {quote_sql_literal(staged_pq.as_posix())} {opts}")
+    except duckdb.Error as stage_err:
+        if "parallel=false" in str(stage_err).lower() or "quoted new lines" in str(stage_err).lower():
+            np_reader = reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
+            with single_thread_copy(conn, enabled=single_thread):
+                conn.execute(f"COPY (SELECT * FROM {np_reader}) TO {quote_sql_literal(staged_pq.as_posix())} {opts}")
+        else:
+            raise
+
+
 def build_unified_raw_view(
     conn: duckdb.DuckDBPyConnection,
     storage: StorageBackend,
@@ -1439,9 +1594,12 @@ def build_unified_raw_view(
     *,
     view_name: str = "unified_raw",
     temp_dir: Path | None = None,
+    single_thread: bool = True,
+    row_group_size: int = 50_000,
+    row_group_size_bytes: str = "16MB",
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> tuple[list[FileSummaryStats], list[SchemaDriftEvent], dict[str, int], dict[str, str]]:
-    """Inspect every file individually, strip UTF-8 BOM from headers, compute drift, and union."""
+    """Inspect every file (incl. streaming .zip/.gz), strip UTF-8 BOM from headers, compute drift, and union."""
     from pathlib import Path
     import tempfile
 
@@ -1454,57 +1612,128 @@ def build_unified_raw_view(
 
     norm_dir = (temp_dir / "_qnorm_inputs") if temp_dir is not None else Path(tempfile.mkdtemp(prefix="qnorm_"))
 
+    # Expand any .zip archives via streaming extract -> Parquet stage -> immediate delete.
+    expanded_items: list[tuple[InputManifestFile, str, str]] = []  # (manifest_file, uri, effective_format)
+    for f_idx, f in enumerate(files):
+        if f.file_format == "zip":
+            norm_dir.mkdir(parents=True, exist_ok=True)
+            dl_zip = norm_dir / f"arc_{f_idx}.zip"
+            if isinstance(storage, LocalStorageBackend):
+                zip_path = storage.resolve_path(f.object_key)
+                owns_zip = False
+            elif isinstance(storage, S3StorageBackend):
+                storage._client.download_file(storage.bucket, f.object_key, str(dl_zip))
+                zip_path = dl_zip
+                owns_zip = True
+            else:
+                raise ValueError("Unsupported storage backend for ZIP archive.")
+
+            try:
+                inspection = inspect_zip_local(zip_path)
+                for e_idx, entry in enumerate(inspection.entries):
+                    extracted = norm_dir / f"zip_{f_idx}_{e_idx}_{Path(entry.relative_path).name}"
+                    extract_zip_member_streaming(zip_path, entry.relative_path, extracted)
+                    child_uri = extracted.as_posix()
+                    child_fmt: str = entry.inner_format
+                    try:
+                        if child_fmt == "xlsx":
+                            mat = materialize_robust_tabular_csv(extracted, "xlsx", norm_dir)
+                            extracted.unlink(missing_ok=True)
+                            if mat is not None:
+                                staged_pq = norm_dir / f"zip_staged_{f_idx}_{e_idx}.parquet"
+                                _stage_file_to_parquet(
+                                    conn, mat.as_posix(), "csv", staged_pq,
+                                    single_thread=single_thread, row_group_size=row_group_size,
+                                    row_group_size_bytes=row_group_size_bytes,
+                                )
+                                mat.unlink(missing_ok=True)
+                                child_uri = staged_pq.as_posix()
+                                child_fmt = "parquet"
+                        elif child_fmt in ("csv", "tsv", "gz"):
+                            mat = (
+                                materialize_robust_tabular_csv(extracted, child_fmt, norm_dir)  # type: ignore[arg-type]
+                                if child_fmt in ("csv", "tsv")
+                                else None
+                            )
+                            src_to_stage = mat if mat is not None else extracted
+                            staged_pq = norm_dir / f"zip_staged_{f_idx}_{e_idx}.parquet"
+                            _stage_file_to_parquet(
+                                conn,
+                                src_to_stage.as_posix(),
+                                "csv" if mat is not None else child_fmt,
+                                staged_pq,
+                                source_name=entry.relative_path,
+                                single_thread=single_thread,
+                                row_group_size=row_group_size,
+                                row_group_size_bytes=row_group_size_bytes,
+                            )
+                            if mat is not None:
+                                mat.unlink(missing_ok=True)
+                            extracted.unlink(missing_ok=True)
+                            child_uri = staged_pq.as_posix()
+                            child_fmt = "parquet"
+                    except Exception:
+                        extracted.unlink(missing_ok=True)
+                        raise
+                    child_file = InputManifestFile(
+                        file_id=f"{f.file_id}:{e_idx}",
+                        relative_path=f"{f.relative_path}/{entry.relative_path}"[:512],
+                        file_name=Path(entry.relative_path).name[:255],
+                        file_format=entry.inner_format,
+                        size_bytes=entry.uncompressed_bytes,
+                        object_key=f.object_key,
+                        parent_file_id=f.file_id,
+                        source_archive=f.relative_path,
+                    )
+                    expanded_items.append((child_file, child_uri, child_fmt))
+            finally:
+                if owns_zip:
+                    dl_zip.unlink(missing_ok=True)
+        else:
+            effective_format = f.file_format
+            uri = storage.duckdb_uri_for_key(f.object_key)
+            if isinstance(storage, LocalStorageBackend):
+                src_path = storage.resolve_path(f.object_key)
+                if f.file_format in ("csv", "tsv", "xlsx"):
+                    mat = materialize_robust_tabular_csv(src_path, f.file_format, norm_dir)
+                    if mat is not None:
+                        uri = mat.as_posix()
+                        effective_format = "csv"
+            elif isinstance(storage, S3StorageBackend) and f.file_format == "xlsx":
+                norm_dir.mkdir(parents=True, exist_ok=True)
+                dl_path = norm_dir / f"s3_{f_idx}.xlsx"
+                storage._client.download_file(storage.bucket, f.object_key, str(dl_path))
+                mat = materialize_robust_tabular_csv(dl_path, "xlsx", norm_dir)
+                dl_path.unlink(missing_ok=True)
+                if mat is not None:
+                    uri = mat.as_posix()
+                    effective_format = "csv"
+            elif isinstance(storage, S3StorageBackend) and effective_format in ("csv", "tsv", "gz"):
+                # Stage S3 CSV/TSV/GZ once to compressed local Zstd Parquet so Pass 1/Pass 5 avoid repeated S3 scans.
+                norm_dir.mkdir(parents=True, exist_ok=True)
+                staged_pq = norm_dir / f"staged_{f_idx}.parquet"
+                _stage_file_to_parquet(
+                    conn, uri, effective_format, staged_pq,
+                    source_name=f.relative_path,
+                    single_thread=single_thread,
+                    row_group_size=row_group_size,
+                    row_group_size_bytes=row_group_size_bytes,
+                )
+                uri = staged_pq.as_posix()
+                effective_format = "parquet"
+            expanded_items.append((f, uri, effective_format))
+
     col_raw_types: dict[str, set[str]] = {}
     per_file_views: list[tuple[str, list[str], list[str]]] = []
-    total_files = len(files)
-    for idx, f in enumerate(files):
-        effective_format = f.file_format
-        uri = storage.duckdb_uri_for_key(f.object_key)
-        if isinstance(storage, LocalStorageBackend):
-            src_path = storage.resolve_path(f.object_key)
-            mat = materialize_robust_tabular_csv(src_path, f.file_format, norm_dir)
-            if mat is not None:
-                uri = mat.as_posix()
-                effective_format = "csv"
-        elif isinstance(storage, S3StorageBackend) and f.file_format == "xlsx":
-            norm_dir.mkdir(parents=True, exist_ok=True)
-            dl_path = norm_dir / f"s3_{idx}.xlsx"
-            storage._client.download_file(storage.bucket, f.object_key, str(dl_path))
-            mat = materialize_robust_tabular_csv(dl_path, "xlsx", norm_dir)
-            if mat is not None:
-                uri = mat.as_posix()
-                effective_format = "csv"
-        elif isinstance(storage, S3StorageBackend) and effective_format in ("csv", "tsv"):
-            # Stage S3 CSV/TSV once to compressed local Zstd Parquet so Pass 1/Pass 5 avoid repeated S3 scans.
-            norm_dir.mkdir(parents=True, exist_ok=True)
-            staged_pq = norm_dir / f"staged_{idx}.parquet"
-            s3_reader = build_reader_sql(uri, effective_format, all_varchar=True)
-            try:
-                with single_thread_copy(conn):
-                    conn.execute(
-                        f"COPY (SELECT * FROM {s3_reader}) TO {quote_sql_literal(staged_pq.as_posix())} "
-                        "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')"
-                    )
-            except duckdb.Error as stage_err:
-                if "parallel=false" in str(stage_err).lower() or "quoted new lines" in str(stage_err).lower():
-                    s3_np = s3_reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
-                    with single_thread_copy(conn):
-                        conn.execute(
-                            f"COPY (SELECT * FROM {s3_np}) TO {quote_sql_literal(staged_pq.as_posix())} "
-                            "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')"
-                        )
-                else:
-                    raise
-            uri = staged_pq.as_posix()
-            effective_format = "parquet"
-
-        raw_reader = build_reader_sql(uri, effective_format, all_varchar=True)
+    total_files = len(expanded_items)
+    for idx, (f, uri, effective_format) in enumerate(expanded_items):
+        raw_reader = build_reader_sql(uri, effective_format, all_varchar=True, source_name=f.relative_path)  # type: ignore[arg-type]
         temp_view = f"_file_raw_{idx}"
         try:
             conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {raw_reader}")
             row_cnt_res = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {temp_view}").fetchone()
         except duckdb.Error as first_err:
-            if effective_format in ("csv", "tsv"):
+            if effective_format in ("csv", "tsv", "gz"):
                 if "parallel=false" in str(first_err).lower() or "quoted new lines" in str(first_err).lower():
                     no_par_reader = raw_reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
                     conn.execute(f"CREATE OR REPLACE TEMP VIEW {temp_view} AS SELECT * FROM {no_par_reader}")
@@ -1527,9 +1756,11 @@ def build_unified_raw_view(
         clean_cols = [c.replace("\ufeff", "").strip() or f"col_{ci + 1}" for ci, c in enumerate(raw_cols)]
         row_cnt = int(row_cnt_res[0] or 0) if row_cnt_res else 0
 
-        if effective_format in ("csv", "tsv"):
+        if effective_format in ("csv", "tsv", "gz"):
             try:
-                typed_reader = build_reader_sql(uri, effective_format, all_varchar=False)
+                typed_reader = build_reader_sql(
+                    uri, effective_format, all_varchar=False, source_name=f.relative_path  # type: ignore[arg-type]
+                )
                 typed_desc = conn.execute(f"DESCRIBE SELECT * FROM {typed_reader}").fetchall()
                 file_types = {
                     str(r[0]).replace("\ufeff", "").strip() or f"col_{ci + 1}": _normalize_duckdb_type(str(r[1]))
@@ -1658,6 +1889,9 @@ def run_pass1_profile(
     files: list[InputManifestFile],
     max_fingerprint_bytes: int = 24_000,
     temp_dir: Path | None = None,
+    single_thread: bool = True,
+    row_group_size: int = 50_000,
+    row_group_size_bytes: str = "16MB",
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> DatasetFingerprint:
     """Execute full Pass 1 profiling (0 LLM tokens) and return validated metadata-only DatasetFingerprint."""
@@ -1667,6 +1901,9 @@ def run_pass1_profile(
         files,
         view_name="unified_raw",
         temp_dir=temp_dir,
+        single_thread=single_thread,
+        row_group_size=row_group_size,
+        row_group_size_bytes=row_group_size_bytes,
         progress_cb=progress_cb,
     )
 
@@ -1716,8 +1953,9 @@ def run_pass1_profile(
         generated_at=utc_now_iso(),
         unified_row_count=total_rows,
         unified_column_count=len(columns),
-        total_files=len(files),
+        total_files=len(file_summaries) or len(files),
         total_bytes=total_bytes,
+        is_sampled=(total_rows > 250_000),
         empty_row_count=empty_row_count,
         exact_duplicate_row_count=exact_dup_count,
         exact_duplicate_rate=exact_dup_rate,

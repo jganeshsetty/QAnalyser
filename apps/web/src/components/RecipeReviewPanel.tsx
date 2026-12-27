@@ -17,6 +17,8 @@ export interface RecipeReviewPanelProps {
   onApprove: () => void;
   approving: boolean;
   approveError: string | null;
+  estimatedRows?: number | null;
+  inputBytes?: number | null;
 }
 
 const PII_STRATEGIES = [
@@ -143,7 +145,12 @@ export function RecipeReviewPanel({
   onApprove,
   approving,
   approveError,
+  estimatedRows,
+  inputBytes,
 }: RecipeReviewPanelProps) {
+  const isLargeDataset =
+    (estimatedRows !== null && estimatedRows !== undefined && estimatedRows > 500_000) ||
+    (inputBytes !== null && inputBytes !== undefined && inputBytes > 150 * 1024 * 1024);
   const enabledCount = rules.filter((r) => r.enabled).length;
   const phase4Rules = rules.filter((r) => getRulePhase(r) === "phase4");
   const allPhase4Enabled =
@@ -191,7 +198,9 @@ export function RecipeReviewPanel({
             {llmModel ? ` (${llmModel})` : ""} · {formatCount(enabledCount)} of{" "}
             {formatCount(rules.length)} rules enabled · Output:{" "}
             <span className="font-mono">
-              {recipe.outputFormat} ({recipe.outputCompression}) + CSV + ZIP bundle
+              {isLargeDataset
+                ? `${recipe.outputFormat} (${recipe.outputCompression}) shards only (CSV/ZIP skipped above limit)`
+                : `${recipe.outputFormat} (${recipe.outputCompression}) + CSV + ZIP bundle`}
             </span>
           </p>
         </div>

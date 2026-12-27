@@ -82,6 +82,14 @@ export const DisguisedNullCountSchema = z
   .strict();
 export type DisguisedNullCount = z.infer<typeof DisguisedNullCountSchema>;
 
+export const ShapePatternCountSchema = z
+  .object({
+    pattern: z.string().min(1).max(40),
+    count: z.number().int().min(5),
+  })
+  .strict();
+export type ShapePatternCount = z.infer<typeof ShapePatternCountSchema>;
+
 export const HistogramBinSchema = z
   .object({
     lower: z.number().finite(),
@@ -134,6 +142,8 @@ export const ColumnProfileSchema = z
     isKeyCandidate: z.boolean().default(false),
     isEmptyOrJunk: z.boolean().default(false),
     hasFractionalValues: z.boolean().default(false),
+    isShortUpperCode: z.boolean().default(false),
+    shapePatterns: z.array(ShapePatternCountSchema).max(6).default([]),
     piiSignals: z.array(PiiSignalSchema).max(7),
     riskLevel: z.enum(["low", "medium", "high", "critical"]),
     riskReasons: z.array(z.string().max(160)).max(6),
@@ -205,6 +215,7 @@ export const DatasetFingerprintSchema = z
     unifiedColumnCount: z.number().int().nonnegative(),
     totalFiles: z.number().int().positive(),
     totalBytes: z.number().int().nonnegative(),
+    isSampled: z.boolean().default(false),
     emptyRowCount: z.number().int().nonnegative().default(0),
     exactDuplicateRowCount: z.number().int().nonnegative(),
     exactDuplicateRate: z.number().min(0).max(1),

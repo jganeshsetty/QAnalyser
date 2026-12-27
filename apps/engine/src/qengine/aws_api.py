@@ -50,7 +50,10 @@ from qengine.storage import (
     S3StorageBackend,
     StorageSecurityError,
     build_storage_backend,
+    detect_inner_tabular_format,
     get_spill_disk_status,
+    inspect_zip_local,
+    inspect_zip_via_s3_range,
     sanitize_object_key,
 )
 
@@ -81,19 +84,9 @@ def _iso_z(dt: datetime) -> str:
 
 def _detect_format(file_name: str) -> SupportedFileFormat | None:
     lower = file_name.lower()
-    if lower.endswith(".csv"):
-        return "csv"
-    if lower.endswith(".tsv"):
-        return "tsv"
-    if lower.endswith(".xlsx"):
-        return "xlsx"
-    if lower.endswith(".parquet"):
-        return "parquet"
-    if lower.endswith(".jsonl") or lower.endswith(".ndjson"):
-        return "jsonl"
-    if lower.endswith(".json"):
-        return "json"
-    return None
+    if lower.endswith(".zip"):
+        return "zip"
+    return detect_inner_tabular_format(lower)
 
 
 def _sanitize_rel_path(raw_path: str) -> str:
@@ -186,7 +179,7 @@ class _StrictApiModel(BaseModel):
 
 class CreateJobFileBody(_StrictApiModel):
     relativePath: str = Field(min_length=1, max_length=512)
-    sizeBytes: int = Field(ge=0, le=100 * 1024 * 1024 * 1024)
+    sizeBytes: int = Field(ge=0, le=150 * 1024 * 1024 * 1024)
     contentType: str = Field(default="application/octet-stream", min_length=1, max_length=128)
     clientSha256: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
@@ -423,6 +416,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         return row
 
     def _manifest_files_from_rows(file_rows: list[Any]) -> list[InputManifestFile]:
+        # Exclude child records expanded from ZIPs so we don't ingest the same archive twice.
         return [
             InputManifestFile(
                 file_id=r["id"],
@@ -433,8 +427,10 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 size_bytes=int(r["uploaded_bytes"] or r["size_bytes"]),
                 etag=r["etag"],
                 client_sha256=r["client_sha256"],
+                parent_file_id=(r["parent_file_id"] if "parent_file_id" in r.keys() else None),
             )
             for r in file_rows
+            if not (r["parent_file_id"] if "parent_file_id" in r.keys() else None)
         ]
 
     def _run_execute_pipeline(
@@ -516,6 +512,49 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             _touch_expiry()
 
         try:
+            # Pre-download ZIP Central Directory check (S3 HTTP Range) + exact peak disk guard + child DB records.
+            free_bytes = int(get_spill_disk_status(cfg.duckdb_temp_dir).get("freeBytes", 0))
+            for mf in manifest_files:
+                if mf.file_format != "zip":
+                    continue
+                if isinstance(storage, S3StorageBackend):
+                    zip_info = inspect_zip_via_s3_range(storage, mf.object_key, mf.size_bytes)
+                elif isinstance(storage, LocalStorageBackend):
+                    zip_info = inspect_zip_local(storage.resolve_path(mf.object_key))
+                else:
+                    raise ValueError("Unsupported storage backend for ZIP inspection.")
+                peak_bytes = (
+                    zip_info.archive_bytes
+                    + zip_info.max_entry_uncompressed_bytes
+                    + zip_info.estimated_parquet_bytes
+                )
+                if free_bytes > 0 and peak_bytes > free_bytes:
+                    raise ValueError(
+                        f"ZIP '{mf.relative_path}' requires ~{peak_bytes / (1024 ** 3):.1f} GiB peak scratch disk "
+                        f"(zip + largest entry + Parquet), but only {free_bytes / (1024 ** 3):.1f} GiB is free."
+                    )
+                child_records = [
+                    {
+                        "id": f"{mf.file_id}:{e_idx}",
+                        "relativePath": f"{mf.relative_path}/{entry.relative_path}"[:512],
+                        "fileName": Path(entry.relative_path).name[:255],
+                        "contentType": "application/octet-stream",
+                        "fileFormat": entry.inner_format,
+                        "sizeBytes": entry.uncompressed_bytes,
+                        "objectKey": mf.object_key,
+                        "uploadMode": _api_storage_mode(cfg) if _api_storage_mode(cfg) == "local_dev" else "single",
+                    }
+                    for e_idx, entry in enumerate(zip_info.entries)
+                ]
+                store.register_zip_child_files(job_id, mf.file_id, child_records)
+                store.append_event(
+                    job_id,
+                    "profiling",
+                    "info",
+                    f"Verified ZIP '{mf.relative_path}': {len(zip_info.entries)} tabular file(s), "
+                    f"{zip_info.total_uncompressed_bytes / (1024 ** 2):.1f} MiB uncompressed.",
+                )
+
             with DuckDBSession(cfg, storage, job_id=f"{job_id}_prof") as session:
                 fp = run_pass1_profile(
                     session.conn,
@@ -524,6 +563,9 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                     files=manifest_files,
                     max_fingerprint_bytes=cfg.fingerprint_max_bytes,
                     temp_dir=session.temp_dir,
+                    single_thread=cfg.single_thread_copy,
+                    row_group_size=cfg.duckdb_row_group_size,
+                    row_group_size_bytes=cfg.duckdb_row_group_size_bytes,
                     progress_cb=on_progress,
                 )
             fp_json = json.dumps(fp.model_dump(by_alias=True, mode="json"), separators=(",", ":"))
@@ -594,6 +636,9 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             "queuedJobs": job_queue.queued_jobs,
             "maxConcurrentJobs": job_queue.max_concurrent_jobs,
             "memoryLimit": cfg.duckdb_memory_limit,
+            "threads": cfg.duckdb_threads,
+            "singleThreadCopy": cfg.single_thread_copy,
+            "rowGroupSizeBytes": cfg.duckdb_row_group_size_bytes,
             "maxTempDirSize": cfg.duckdb_max_temp_dir_size,
             "spillDisk": get_spill_disk_status(cfg.duckdb_temp_dir),
             "freeTierPolicy": {
@@ -633,7 +678,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 raise _error(
                     400,
                     "UNSUPPORTED_FILE_FORMAT",
-                    f"Unsupported format for '{safe_path}'. Use csv, tsv, parquet, jsonl, ndjson, or json.",
+                    f"Unsupported format for '{safe_path}'. Use csv, tsv, xlsx, parquet, jsonl, json, zip, or .gz.",
                 )
             total_bytes += item.sizeBytes
             if total_bytes > MAX_BATCH_BYTES:
@@ -660,13 +705,21 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 }
             )
 
-        # Pre-flight spill disk admission control (1.5x CSV/TSV/JSON, 2.5x Parquet).
+        # Pre-flight spill disk admission control:
+        # 1.5x CSV/TSV/JSON, 2.5x Parquet, 4.5x .gz (streams without unzip but expands ~4-5x), 3.5x ZIP estimate
+        # (ZIP exact zip + max_entry + parquet check runs via S3 HTTP Range before download).
         free_bytes = int(get_spill_disk_status(cfg.duckdb_temp_dir).get("freeBytes", 0))
         if free_bytes > 0 and total_bytes > 0:
-            required_bytes = sum(
-                int(p["sizeBytes"] * (2.5 if p["fileFormat"] == "parquet" else 1.5))
-                for p in prepared
-            )
+            def _mult(fmt: str) -> float:
+                if fmt == "gz":
+                    return 4.5
+                if fmt == "zip":
+                    return 3.5
+                if fmt == "parquet":
+                    return 2.5
+                return 1.5
+
+            required_bytes = sum(int(p["sizeBytes"] * _mult(str(p["fileFormat"]))) for p in prepared)
             if required_bytes > free_bytes:
                 raise _error(
                     507,
@@ -939,7 +992,10 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             raise _error(404, "FILE_NOT_FOUND", "File not found")
 
         if f_row["status"] == "completed":
-            all_rows = store.list_job_files(job_id)
+            all_rows = [
+            r for r in store.list_job_files(job_id)
+            if not (r["parent_file_id"] if "parent_file_id" in r.keys() else None)
+        ]
             refreshed = store.get_job_row(job_id)
             assert refreshed is not None
             return {
@@ -1002,7 +1058,10 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 raise _error(400, "SIZE_MISMATCH", f"Uploaded {actual_size} != declared {expected_size}")
 
         store.mark_file_completed(job_id, f_row["id"], actual_size, final_etag, body.clientSha256)
-        all_rows = store.list_job_files(job_id)
+        all_rows = [
+            r for r in store.list_job_files(job_id)
+            if not (r["parent_file_id"] if "parent_file_id" in r.keys() else None)
+        ]
         done_rows = [r for r in all_rows if r["status"] == "completed"]
         uploaded_files = len(done_rows)
         uploaded_bytes = sum(int(r["uploaded_bytes"]) for r in done_rows)

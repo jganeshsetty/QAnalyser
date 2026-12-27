@@ -69,7 +69,7 @@ CREATE TABLE IF NOT EXISTS job_files (
   relative_path TEXT NOT NULL,
   file_name TEXT NOT NULL,
   content_type TEXT NOT NULL,
-  file_format TEXT NOT NULL CHECK (file_format IN ('csv', 'tsv', 'xlsx', 'parquet', 'jsonl', 'json')),
+  file_format TEXT NOT NULL CHECK (file_format IN ('csv', 'tsv', 'xlsx', 'parquet', 'jsonl', 'json', 'zip', 'gz')),
   size_bytes INTEGER NOT NULL,
   part_size_bytes INTEGER NOT NULL,
   total_parts INTEGER NOT NULL,
@@ -80,6 +80,7 @@ CREATE TABLE IF NOT EXISTS job_files (
   uploaded_bytes INTEGER NOT NULL DEFAULT 0,
   etag TEXT,
   client_sha256 TEXT,
+  parent_file_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
@@ -195,6 +196,7 @@ def map_file_row(row: sqlite3.Row) -> dict[str, Any]:
         "uploadedBytes": int(row["uploaded_bytes"]),
         "etag": row["etag"],
         "clientSha256": row["client_sha256"],
+        "parentFileId": row["parent_file_id"] if "parent_file_id" in row.keys() else None,
         "updatedAt": row["updated_at"],
     }
 
@@ -232,6 +234,122 @@ class SqliteJobStore:
             self._conn.execute("PRAGMA busy_timeout = 5000")
             self._conn.execute("PRAGMA synchronous = NORMAL")
             self._conn.executescript(_SCHEMA_SQL)
+            self._migrate_job_files_if_needed()
+            self._conn.commit()
+
+    def _migrate_job_files_if_needed(self) -> None:
+        """Back up DB (.bak) and transactionally rebuild job_files if CHECK lacks 'zip'/'gz' or parent_file_id."""
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'job_files'"
+        ).fetchone()
+        if not row or not row["sql"]:
+            return
+        ddl = str(row["sql"])
+        has_zip = "'zip'" in ddl
+        has_gz = "'gz'" in ddl
+        has_parent = "parent_file_id" in ddl
+        if has_zip and has_gz and has_parent:
+            return
+
+        # WAL-safe online backup before destructive table rebuild.
+        if self.db_path.is_file() and self.db_path.stat().st_size > 0:
+            import time
+
+            bak_path = self.db_path.with_name(f"{self.db_path.name}.bak.{int(time.time())}")
+            bak_conn = sqlite3.connect(str(bak_path))
+            try:
+                self._conn.backup(bak_conn)
+            finally:
+                bak_conn.close()
+
+        cols_existing = {str(r[1]) for r in self._conn.execute("PRAGMA table_info(job_files)").fetchall()}
+        parent_select = "parent_file_id" if "parent_file_id" in cols_existing else "NULL"
+        self._conn.execute("PRAGMA foreign_keys = OFF")
+        self._conn.execute("BEGIN")
+        try:
+            self._conn.execute(
+                """
+                CREATE TABLE job_files_new (
+                  id TEXT PRIMARY KEY,
+                  job_id TEXT NOT NULL,
+                  relative_path TEXT NOT NULL,
+                  file_name TEXT NOT NULL,
+                  content_type TEXT NOT NULL,
+                  file_format TEXT NOT NULL CHECK (file_format IN ('csv', 'tsv', 'xlsx', 'parquet', 'jsonl', 'json', 'zip', 'gz')),
+                  size_bytes INTEGER NOT NULL,
+                  part_size_bytes INTEGER NOT NULL,
+                  total_parts INTEGER NOT NULL,
+                  object_key TEXT NOT NULL,
+                  upload_id TEXT,
+                  upload_mode TEXT NOT NULL CHECK (upload_mode IN ('multipart', 'single', 'local_dev')),
+                  status TEXT NOT NULL CHECK (status IN ('pending', 'uploading', 'completed', 'aborted', 'failed')),
+                  uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+                  etag TEXT,
+                  client_sha256 TEXT,
+                  parent_file_id TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY (job_id) REFERENCES jobs(id) ON DELETE CASCADE,
+                  UNIQUE (job_id, relative_path)
+                )
+                """
+            )
+            self._conn.execute(
+                f"""
+                INSERT INTO job_files_new (
+                  id, job_id, relative_path, file_name, content_type, file_format,
+                  size_bytes, part_size_bytes, total_parts, object_key, upload_id,
+                  upload_mode, status, uploaded_bytes, etag, client_sha256,
+                  parent_file_id, created_at, updated_at
+                )
+                SELECT
+                  id, job_id, relative_path, file_name, content_type, file_format,
+                  size_bytes, part_size_bytes, total_parts, object_key, upload_id,
+                  upload_mode, status, uploaded_bytes, etag, client_sha256,
+                  {parent_select}, created_at, updated_at
+                FROM job_files
+                """
+            )
+            self._conn.execute("DROP TABLE job_files")
+            self._conn.execute("ALTER TABLE job_files_new RENAME TO job_files")
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_job_files_job_status ON job_files (job_id, status)"
+            )
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._conn.execute("PRAGMA foreign_keys = ON")
+
+    def register_zip_child_files(
+        self,
+        job_id: str,
+        parent_file_id: str,
+        children: list[dict[str, Any]],
+    ) -> None:
+        """Persist validated inner entries of a multi-file ZIP archive as tracked child records."""
+        if not children:
+            return
+        now = utc_now_iso()
+        with self._lock:
+            for ch in children:
+                self._conn.execute(
+                    """
+                    INSERT INTO job_files (
+                      id, job_id, relative_path, file_name, content_type, file_format,
+                      size_bytes, part_size_bytes, total_parts, object_key, upload_mode,
+                      status, uploaded_bytes, etag, client_sha256, parent_file_id,
+                      created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, 1, ?, ?, 'completed', ?, NULL, NULL, ?, ?, ?)
+                    ON CONFLICT(job_id, relative_path) DO NOTHING
+                    """,
+                    (
+                        ch["id"], job_id, ch["relativePath"], ch["fileName"], ch["contentType"],
+                        ch["fileFormat"], int(ch["sizeBytes"]), ch["objectKey"], ch["uploadMode"],
+                        int(ch["sizeBytes"]), parent_file_id, now, now,
+                    ),
+                )
             self._conn.commit()
 
     def close(self) -> None:

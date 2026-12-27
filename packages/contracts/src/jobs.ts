@@ -25,6 +25,8 @@ export const SupportedFileFormatSchema = z.enum([
   "parquet",
   "jsonl",
   "json",
+  "zip",
+  "gz",
 ]);
 export type SupportedFileFormat = z.infer<typeof SupportedFileFormatSchema>;
 
@@ -69,6 +71,7 @@ export const ManifestFileSchema = z.object({
   uploadedBytes: z.number().int().nonnegative(),
   etag: z.string().nullable().optional(),
   clientSha256: z.string().regex(/^[a-f0-9]{64}$/).nullable().optional(),
+  parentFileId: z.string().nullable().optional(),
   updatedAt: z.string().datetime(),
 });
 export type ManifestFile = z.infer<typeof ManifestFileSchema>;
@@ -132,8 +135,19 @@ export function sanitizeRelativePath(rawPath: string): string {
 
 export function detectFileFormat(fileName: string): SupportedFileFormat | null {
   const lower = fileName.toLowerCase();
+  if (lower.endsWith(".zip")) return "zip";
+  if (
+    lower.endsWith(".csv.gz") ||
+    lower.endsWith(".tsv.gz") ||
+    lower.endsWith(".jsonl.gz") ||
+    lower.endsWith(".ndjson.gz") ||
+    lower.endsWith(".json.gz")
+  ) {
+    return "gz";
+  }
   if (lower.endsWith(".csv")) return "csv";
   if (lower.endsWith(".tsv")) return "tsv";
+  if (lower.endsWith(".xlsx")) return "xlsx";
   if (lower.endsWith(".parquet")) return "parquet";
   if (lower.endsWith(".jsonl") || lower.endsWith(".ndjson")) return "jsonl";
   if (lower.endsWith(".json")) return "json";

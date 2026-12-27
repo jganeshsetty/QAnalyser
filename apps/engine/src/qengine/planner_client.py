@@ -61,7 +61,7 @@ _DEFAULT_MASK_BY_PII = {
     "api_key": "redact_static",
 }
 
-_TITLE_CASE_HINTS = ("city", "country", "state", "region", "name", "category", "item", "product", "location", "department")
+_TITLE_CASE_HINTS = ("city", "county", "country", "state", "region", "name", "category", "item", "product", "location", "department")
 
 
 def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecipe:
@@ -232,7 +232,13 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             )
 
         # 3d. Case standardization & OpenRefine-style key-collision clustering.
-        if col.mixed_case_likelihood and not has_regex_pii and col.cardinality_ratio <= 0.85:
+        # Never title/lower-case short uppercase code columns (e.g., US states 'CA', bearings 'NNW', ISO codes).
+        if (
+            col.mixed_case_likelihood
+            and not col.is_short_upper_code
+            and not has_regex_pii
+            and col.cardinality_ratio <= 0.85
+        ):
             low_name = name.lower()
             case_mode = "title" if any(h in low_name for h in _TITLE_CASE_HINTS) else "lower"
             rules.append(

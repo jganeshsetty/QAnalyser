@@ -114,7 +114,8 @@ def test_pass1_fingerprint_contains_zero_raw_rows_or_pii_literals(tmp_path: Path
         assert forbidden_literal not in serialized
 
     assert fp.pii_column_count >= 4
-    assert fp.total_pii_matches >= 8
+    # 2 emails + 2 SSNs + 1 Luhn-valid card (4111-2222-3333-4444 fails Luhn) + 2 API keys = 7.
+    assert fp.total_pii_matches == 7
 
 
 import pytest  # noqa: E402

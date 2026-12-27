@@ -187,6 +187,7 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                 {formatCount(fingerprint.emptyRowCount ?? 0)} blank rows ·{" "}
                 {formatCount(fingerprint.exactDuplicateRowCount)} exact duplicates (
                 {formatPercent(fingerprint.exactDuplicateRate)})
+                {fingerprint.isSampled ? " · sampled (250k rows)" : ""}
               </p>
             </div>
             <Badge variant="accent">Zero sample values exposed</Badge>
@@ -255,7 +256,9 @@ export function ColumnHealthPanel({ fingerprint }: ColumnHealthPanelProps) {
                 <th className="px-3 py-2.5">Type</th>
                 <th className="px-3 py-2.5 text-right">Null rate</th>
                 <th className="px-3 py-2.5 text-right">Disguised nulls</th>
-                <th className="px-3 py-2.5 text-right">Distinct</th>
+                <th className="px-3 py-2.5 text-right">
+                  {fingerprint.isSampled ? "Distinct (sampled)" : "Distinct"}
+                </th>
                 <th className="px-3 py-2.5">PII</th>
                 <th className="px-4 py-2.5 text-right">Risk</th>
               </tr>

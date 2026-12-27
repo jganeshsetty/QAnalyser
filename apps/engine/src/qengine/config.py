@@ -3,11 +3,181 @@
 from __future__ import annotations
 
 import os
+import re
+import shutil
 import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 StorageMode = Literal["s3", "local"]
+
+_OS_RESERVE_BYTES = 320 * 1024 * 1024
+_MIN_DUCKDB_BYTES = 256 * 1024 * 1024
+_MIN_TEMP_BYTES = 512 * 1024 * 1024
+_SINGLE_THREAD_THRESHOLD_BYTES = 2 * 1024 * 1024 * 1024
+_CGROUP_V1_SENTINEL = 1 << 50
+
+
+def parse_memory_limit_bytes(raw: str) -> int:
+    """Parse DuckDB memory_limit strings like '448MB', '11GB', '42GiB' into bytes."""
+    m = re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*(b|kb|kib|mb|mib|gb|gib|tb|tib)?\s*", raw, re.IGNORECASE)
+    if not m:
+        return 512 * 1024 * 1024
+    num = float(m.group(1))
+    unit = (m.group(2) or "b").lower()
+    mult = {
+        "b": 1,
+        "kb": 1000,
+        "kib": 1024,
+        "mb": 1000**2,
+        "mib": 1024**2,
+        "gb": 1000**3,
+        "gib": 1024**3,
+        "tb": 1000**4,
+        "tib": 1024**4,
+    }[unit]
+    return max(1, int(num * mult))
+
+
+def _read_host_ram_bytes() -> int | None:
+    try:
+        meminfo = Path("/proc/meminfo")
+        if meminfo.is_file():
+            for line in meminfo.read_text(encoding="ascii", errors="ignore").splitlines():
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    try:
+        if hasattr(os, "sysconf") and "SC_PAGE_SIZE" in os.sysconf_names and "SC_PHYS_PAGES" in os.sysconf_names:
+            return int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _detect_effective_ram_bytes(ram_override_bytes: int | None = None) -> int:
+    """Detect container/host RAM safely, handling cgroups v2 'max' and v1 huge sentinels."""
+    if ram_override_bytes is not None and ram_override_bytes > 0:
+        return int(ram_override_bytes)
+    host_ram = _read_host_ram_bytes()
+
+    # cgroups v2
+    cg2 = Path("/sys/fs/cgroup/memory.max")
+    if cg2.is_file():
+        try:
+            raw = cg2.read_text(encoding="ascii", errors="ignore").strip().lower()
+            if raw and raw != "max" and raw.isdigit():
+                val = int(raw)
+                if val > 0 and val < _CGROUP_V1_SENTINEL and (host_ram is None or val <= host_ram):
+                    return val
+        except OSError:
+            pass
+
+    # cgroups v1
+    cg1 = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    if cg1.is_file():
+        try:
+            raw = cg1.read_text(encoding="ascii", errors="ignore").strip()
+            if raw.isdigit():
+                val = int(raw)
+                if val > 0 and val < _CGROUP_V1_SENTINEL and (host_ram is None or val <= host_ram):
+                    return val
+        except OSError:
+            pass
+
+    if host_ram is not None and host_ram > 0:
+        return host_ram
+    return 1024 * 1024 * 1024  # Safe 1 GiB fallback
+
+
+def _detect_free_disk_bytes(temp_dir: str | Path, disk_free_override_bytes: int | None = None) -> int:
+    if disk_free_override_bytes is not None and disk_free_override_bytes > 0:
+        return int(disk_free_override_bytes)
+    probe = Path(temp_dir)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        return int(shutil.disk_usage(probe).free)
+    except OSError:
+        return 12 * 1024 * 1024 * 1024
+
+
+def format_mib_or_gib(num_bytes: int) -> str:
+    if num_bytes >= 2 * 1024 * 1024 * 1024 and num_bytes % (1024 * 1024 * 1024) == 0:
+        return f"{num_bytes // (1024 * 1024 * 1024)}GB"
+    if num_bytes >= 1024 * 1024 * 1024:
+        return f"{max(1, num_bytes // (1024 * 1024 * 1024))}GB"
+    return f"{max(256, num_bytes // (1024 * 1024))}MB"
+
+
+@dataclass(frozen=True)
+class AutoTunedDuckDB:
+    ram_bytes: int
+    memory_limit_bytes: int
+    memory_limit: str
+    max_temp_dir_size: str
+    threads: int
+    row_group_size: int
+    row_group_size_bytes: str
+    single_thread_copy: bool
+    s3_upload_concurrency: int
+    s3_multipart_chunk_bytes: int
+
+
+def auto_tune_duckdb_settings(
+    temp_dir: str | Path,
+    *,
+    ram_override_bytes: int | None = None,
+    disk_free_override_bytes: int | None = None,
+    cpu_count_override: int | None = None,
+) -> AutoTunedDuckDB:
+    """Compute crash-proof DuckDB limits using a fixed 320 MiB OS/Python reserve."""
+    ram_bytes = _detect_effective_ram_bytes(ram_override_bytes)
+    free_disk = _detect_free_disk_bytes(temp_dir, disk_free_override_bytes)
+
+    duckdb_bytes = max(
+        _MIN_DUCKDB_BYTES,
+        min(int(ram_bytes * 0.75), ram_bytes - _OS_RESERVE_BYTES),
+    )
+    max_temp_bytes = max(_MIN_TEMP_BYTES, int(free_disk * 0.80))
+
+    cpus = cpu_count_override if (cpu_count_override and cpu_count_override > 0) else (os.cpu_count() or 2)
+    single_thread = duckdb_bytes < _SINGLE_THREAD_THRESHOLD_BYTES
+    if duckdb_bytes >= 16 * 1024 * 1024 * 1024:
+        threads = min(8, max(2, cpus))
+        rg_size = 100_000
+        rg_bytes = "128MB"
+        s3_conc = 8
+        s3_chunk = 128 * 1024 * 1024
+    elif duckdb_bytes >= 4 * 1024 * 1024 * 1024:
+        threads = min(8, max(2, cpus))
+        rg_size = 100_000
+        rg_bytes = "64MB"
+        s3_conc = 8
+        s3_chunk = 64 * 1024 * 1024
+    else:
+        threads = min(2, max(1, cpus))
+        rg_size = 50_000
+        rg_bytes = "16MB"
+        s3_conc = 4
+        s3_chunk = 64 * 1024 * 1024
+
+    return AutoTunedDuckDB(
+        ram_bytes=ram_bytes,
+        memory_limit_bytes=duckdb_bytes,
+        memory_limit=format_mib_or_gib(duckdb_bytes),
+        max_temp_dir_size=format_mib_or_gib(max_temp_bytes),
+        threads=threads,
+        row_group_size=rg_size,
+        row_group_size_bytes=rg_bytes,
+        single_thread_copy=single_thread,
+        s3_upload_concurrency=s3_conc,
+        s3_multipart_chunk_bytes=s3_chunk,
+    )
 
 
 def _parse_storage_mode(raw: str) -> StorageMode:
@@ -60,12 +230,14 @@ class EngineSettings:
     sqlite_db_path: str = _default_sqlite_path()
     storage_mode: StorageMode = "local"
     local_storage_dir: str = ".qanalysis-local"
-    # AWS EC2 t4g.micro ARM64 defaults (2 vCPU, 1 GiB RAM + 2 GB swap, 20 GB gp3 EBS).
-    duckdb_memory_limit: str = "512MB"
+    # AWS EC2 t4g.micro ARM64 defaults; auto_tune_duckdb_settings() scales up on larger workers.
+    duckdb_memory_limit: str = "448MB"
     duckdb_temp_dir: str = _default_temp_dir()
-    duckdb_max_temp_dir_size: str = "12GB"
+    duckdb_max_temp_dir_size: str = "10GB"
     duckdb_threads: int = 2
-    duckdb_row_group_size: int = 100_000
+    duckdb_row_group_size: int = 50_000
+    duckdb_row_group_size_bytes: str = "16MB"
+    single_thread_copy: bool = True
     max_concurrent_jobs: int = 1
     pii_hash_salt_secret: str = ""
     engine_version: str = "0.2.0"
@@ -74,10 +246,30 @@ class EngineSettings:
 
     @classmethod
     def from_env(cls) -> EngineSettings:
-        """Load and validate engine settings from process environment variables."""
+        """Load and validate engine settings from process environment variables with auto-tuning."""
         storage_mode = _parse_storage_mode(os.getenv("STORAGE_MODE", "local"))
         temp_default = _default_temp_dir()
         db_default = _default_sqlite_path()
+        temp_dir = os.getenv("DUCKDB_TEMP_DIR", temp_default).strip() or temp_default
+        tuned = auto_tune_duckdb_settings(temp_dir)
+
+        env_mem = os.getenv("DUCKDB_MEMORY_LIMIT", "").strip()
+        mem_limit = env_mem or tuned.memory_limit
+        mem_bytes = parse_memory_limit_bytes(mem_limit)
+        env_threads = os.getenv("DUCKDB_THREADS", "").strip()
+        threads = _parse_positive_int(env_threads, tuned.threads, "DUCKDB_THREADS") if env_threads else tuned.threads
+        env_max_tmp = os.getenv("DUCKDB_MAX_TEMP_DIR_SIZE", "").strip()
+        max_tmp = env_max_tmp or tuned.max_temp_dir_size
+        env_rg = os.getenv("DUCKDB_ROW_GROUP_SIZE", "").strip()
+        rg_size = (
+            _parse_positive_int(env_rg, tuned.row_group_size, "DUCKDB_ROW_GROUP_SIZE")
+            if env_rg
+            else tuned.row_group_size
+        )
+        rg_bytes = (
+            os.getenv("DUCKDB_ROW_GROUP_SIZE_BYTES", "").strip()
+            or ("16MB" if mem_bytes < _SINGLE_THREAD_THRESHOLD_BYTES else ("128MB" if mem_bytes >= 16 * 1024 * 1024 * 1024 else "64MB"))
+        )
         return cls(
             environment=os.getenv("ENVIRONMENT", "development").strip().lower() or "development",
             allowed_origins=os.getenv(
@@ -93,17 +285,13 @@ class EngineSettings:
             sqlite_db_path=os.getenv("SQLITE_DB_PATH", db_default).strip() or db_default,
             storage_mode=storage_mode,
             local_storage_dir=os.getenv("LOCAL_STORAGE_DIR", ".qanalysis-local").strip(),
-            duckdb_memory_limit=os.getenv("DUCKDB_MEMORY_LIMIT", "512MB").strip() or "512MB",
-            duckdb_temp_dir=os.getenv("DUCKDB_TEMP_DIR", temp_default).strip() or temp_default,
-            duckdb_max_temp_dir_size=os.getenv("DUCKDB_MAX_TEMP_DIR_SIZE", "12GB").strip() or "12GB",
-            duckdb_threads=_parse_positive_int(
-                os.getenv("DUCKDB_THREADS", "2"), 2, "DUCKDB_THREADS"
-            ),
-            duckdb_row_group_size=_parse_positive_int(
-                os.getenv("DUCKDB_ROW_GROUP_SIZE", "100000"),
-                100_000,
-                "DUCKDB_ROW_GROUP_SIZE",
-            ),
+            duckdb_memory_limit=mem_limit,
+            duckdb_temp_dir=temp_dir,
+            duckdb_max_temp_dir_size=max_tmp,
+            duckdb_threads=threads,
+            duckdb_row_group_size=rg_size,
+            duckdb_row_group_size_bytes=rg_bytes,
+            single_thread_copy=mem_bytes < _SINGLE_THREAD_THRESHOLD_BYTES,
             max_concurrent_jobs=_parse_positive_int(
                 os.getenv("MAX_CONCURRENT_JOBS", "1"),
                 1,

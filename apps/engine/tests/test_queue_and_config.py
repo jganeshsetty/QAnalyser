@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from qengine.aws_api import create_aws_app
-from qengine.config import EngineSettings
+from qengine.config import EngineSettings, parse_memory_limit_bytes
 from qengine.queue import EngineJobQueue
 from qengine.storage import DuckDBSession, LocalStorageBackend
 
@@ -21,18 +21,28 @@ def test_aws_t4g_micro_defaults_from_env(monkeypatch) -> None:
         "DUCKDB_THREADS",
         "DUCKDB_TEMP_DIR",
         "DUCKDB_MAX_TEMP_DIR_SIZE",
+        "DUCKDB_ROW_GROUP_SIZE_BYTES",
         "MAX_CONCURRENT_JOBS",
         "MAX_OBJECT_EXPIRY_HOURS",
     ):
         monkeypatch.delenv(var, raising=False)
 
     cfg = EngineSettings.from_env()
-    assert cfg.duckdb_memory_limit == "512MB"
-    assert cfg.duckdb_threads == 2
-    assert cfg.duckdb_max_temp_dir_size == "12GB"
+    assert parse_memory_limit_bytes(cfg.duckdb_memory_limit) >= 256 * 1024 * 1024
+    assert 1 <= cfg.duckdb_threads <= 8
+    assert parse_memory_limit_bytes(cfg.duckdb_max_temp_dir_size) >= 512 * 1024 * 1024
     assert cfg.max_concurrent_jobs == 1
     assert cfg.max_object_expiry_hours == 12
     assert cfg.duckdb_temp_dir.lower().endswith("spill")
+
+    # Explicit env overrides take precedence over auto-tuning.
+    monkeypatch.setenv("DUCKDB_MEMORY_LIMIT", "512MB")
+    monkeypatch.setenv("DUCKDB_MAX_TEMP_DIR_SIZE", "12GB")
+    monkeypatch.setenv("DUCKDB_THREADS", "2")
+    cfg_ov = EngineSettings.from_env()
+    assert cfg_ov.duckdb_memory_limit == "512MB"
+    assert cfg_ov.duckdb_max_temp_dir_size == "12GB"
+    assert cfg_ov.duckdb_threads == 2
 
 
 def test_duckdb_session_applies_spill_and_insertion_order_settings(tmp_path: Path) -> None:

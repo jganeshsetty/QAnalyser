@@ -227,6 +227,10 @@ export function inferContentType(format: SupportedFileFormat): string {
       return "application/x-ndjson";
     case "json":
       return "application/json";
+    case "zip":
+      return "application/zip";
+    case "gz":
+      return "application/gzip";
   }
 }
 

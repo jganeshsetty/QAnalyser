@@ -117,16 +117,30 @@ def _dataset_slug(name: str) -> str:
     return slug or "dataset"
 
 
+def _unlink_spill_paths(paths: list[Path]) -> None:
+    for p in paths:
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def _execute_step(
     conn: duckdb.DuckDBPyConnection,
     step: CompiledStep,
     prev_table: str,
     next_table: str,
     prev_rows: int,
-) -> tuple[bool, str | None, int, int, int, bool]:
+    *,
+    use_single_thread: bool = True,
+    row_group_size: int = 50_000,
+    row_group_size_bytes: str = "16MB",
+    spill_dir: Path | None = None,
+) -> tuple[bool, str | None, int, int, int, bool, list[Path]]:
     """Execute one CompiledStep into next_table.
 
-    Returns (applied, skipped_reason, rows_affected, new_rows, pii_masked_delta, dedup_delta_flag).
+    Returns (applied, skipped_reason, rows_affected, new_rows, pii_masked_delta, dedup_delta_flag, spill_paths).
+    Note: zero-copy steps (`flag_outliers_iqr`) return `next_table == prev_table` in `run_execute_job`.
     """
     rule = step.rule
     cols = _table_columns(conn, prev_table)
@@ -140,7 +154,7 @@ def _execute_step(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table} WHERE {' OR '.join(conds)}"
         )
         curr_rows = _table_count(conn, next_table)
-        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
+        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False, []
 
     if step.kind == "select_transform":
         assert step.target_column is not None and step.select_expr_sql is not None
@@ -172,7 +186,7 @@ def _execute_step(
             step.params,
         )
         pii_delta = non_null_changed if step.pii_type is not None else 0
-        return True, None, rows_affected, prev_rows, pii_delta, False
+        return True, None, rows_affected, prev_rows, pii_delta, False, []
 
     if step.kind == "filter_rows":
         assert step.where_sql is not None
@@ -181,7 +195,7 @@ def _execute_step(
             step.params,
         )
         curr_rows = _table_count(conn, next_table)
-        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
+        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False, []
 
     if step.kind == "drop_column":
         assert step.target_column is not None
@@ -189,7 +203,7 @@ def _execute_step(
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(keep_cols)} FROM {prev_table}"
         )
-        return True, None, prev_rows, prev_rows, 0, False
+        return True, None, prev_rows, prev_rows, 0, False, []
 
     if step.kind == "rename_column":
         assert step.target_column is not None and step.new_name is not None
@@ -200,7 +214,7 @@ def _execute_step(
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}"
         )
-        return True, None, 0, prev_rows, 0, False
+        return True, None, 0, prev_rows, 0, False, []
 
     if step.kind == "cluster_categories":
         assert step.target_column is not None
@@ -237,16 +251,36 @@ def _execute_step(
             f"COALESCE(m.__canon, CAST(t.{qcol} AS VARCHAR)) AS {qcol}" if c == step.target_column else f"t.{quote_raw_ident(c)}"
             for c in cols
         ]
-        conn.execute(
-            f"""
-            CREATE OR REPLACE TEMP TABLE {next_table} AS
-            SELECT {', '.join(select_list)}
-            FROM {prev_table} t
-            LEFT JOIN _qcluster_map m ON ({key_expr.replace(qcol, f't.{qcol}')}) = m.__ckey
-            """
-        )
+        new_spills: list[Path] = []
+        if spill_dir is not None and prev_rows > 250_000:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            spill_pq = spill_dir / f"{next_table}.parquet"
+            with single_thread_copy(conn, enabled=use_single_thread):
+                conn.execute(
+                    f"""
+                    COPY (
+                        SELECT {', '.join(select_list)}
+                        FROM {prev_table} t
+                        LEFT JOIN _qcluster_map m ON ({key_expr.replace(qcol, f't.{qcol}')}) = m.__ckey
+                    ) TO {quote_sql_literal(spill_pq.as_posix())}
+                    (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}')
+                    """
+                )
+            conn.execute(
+                f"CREATE OR REPLACE TEMP VIEW {next_table} AS SELECT * FROM read_parquet({quote_sql_literal(spill_pq.as_posix())})"
+            )
+            new_spills.append(spill_pq)
+        else:
+            conn.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE {next_table} AS
+                SELECT {', '.join(select_list)}
+                FROM {prev_table} t
+                LEFT JOIN _qcluster_map m ON ({key_expr.replace(qcol, f't.{qcol}')}) = m.__ckey
+                """
+            )
         conn.execute("DROP TABLE IF EXISTS _qcluster_map")
-        return True, None, affected, prev_rows, 0, False
+        return True, None, affected, prev_rows, 0, False, new_spills
 
     if step.kind == "resolve_invalid":
         assert step.target_column is not None and step.constraint is not None
@@ -276,7 +310,7 @@ def _execute_step(
                 f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table} WHERE NOT {bad_pred}"
             )
             curr_rows = _table_count(conn, next_table)
-            return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
+            return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False, []
 
         select_list = [
             f"(CASE WHEN {bad_pred} THEN NULL ELSE {qcol} END) AS {qcol}" if c == step.target_column else quote_raw_ident(c)
@@ -285,7 +319,7 @@ def _execute_step(
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}"
         )
-        return True, None, affected, prev_rows, 0, False
+        return True, None, affected, prev_rows, 0, False, []
 
     if step.kind in ("clip_outliers_iqr", "filter_outlier_iqr"):
         assert step.target_column is not None and step.multiplier is not None
@@ -307,7 +341,7 @@ def _execute_step(
         p75 = float(qrow[2]) if qrow and qrow[2] is not None and math.isfinite(float(qrow[2])) else None
         if cnt < 4 or p25 is None or p75 is None or (p75 - p25) <= 0:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, "Insufficient numeric variance for IQR bounds", 0, prev_rows, 0, False
+            return False, "Insufficient numeric variance for IQR bounds", 0, prev_rows, 0, False, []
 
         iqr = p75 - p25
         low = p25 - step.multiplier * iqr
@@ -337,7 +371,7 @@ def _execute_step(
                 f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}",
                 [low, low, high, high],
             )
-            return True, None, affected, prev_rows, 0, False
+            return True, None, affected, prev_rows, 0, False, []
 
         conn.execute(
             f"""
@@ -348,9 +382,10 @@ def _execute_step(
             [low, high],
         )
         curr_rows = _table_count(conn, next_table)
-        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False
+        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, False, []
 
     if step.kind == "flag_outliers_iqr":
+        # Report-only: zero-copy (caller keeps prev_table untouched; never materializes a duplicate table).
         assert step.target_column is not None and step.multiplier is not None
         qcol = quote_ident(step.target_column)
         num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
@@ -368,9 +403,8 @@ def _execute_step(
         cnt = int(qrow[0] or 0) if qrow else 0
         p25 = float(qrow[1]) if qrow and qrow[1] is not None and math.isfinite(float(qrow[1])) else None
         p75 = float(qrow[2]) if qrow and qrow[2] is not None and math.isfinite(float(qrow[2])) else None
-        conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
         if cnt < 4 or p25 is None or p75 is None or (p75 - p25) <= 0:
-            return False, "Insufficient numeric variance for IQR flagging", 0, prev_rows, 0, False
+            return False, "Insufficient numeric variance for IQR flagging", 0, prev_rows, 0, False, []
         iqr = p75 - p25
         low = p25 - step.multiplier * iqr
         high = p75 + step.multiplier * iqr
@@ -383,7 +417,7 @@ def _execute_step(
             [low, high],
         ).fetchone()
         flagged = int(aff_row[0] or 0) if aff_row else 0
-        return True, None, flagged, prev_rows, 0, False
+        return True, None, flagged, prev_rows, 0, False, []
 
     if step.kind == "recover_algebraic":
         assert step.alg_relation in ("multiply", "add") and len(step.alg_cols) == 3
@@ -452,7 +486,7 @@ def _execute_step(
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}"
         )
-        return True, None, affected, prev_rows, 0, False
+        return True, None, affected, prev_rows, 0, False, []
 
     if step.kind == "recover_functional_dep":
         assert step.fd_determinant and step.fd_dependent
@@ -485,7 +519,7 @@ def _execute_step(
         dist_x, pure_x = (int(purity_row[0] or 0), int(purity_row[1] or 0)) if purity_row else (0, 0)
         if dist_x < 2 or (pure_x / dist_x) < step.fd_min_purity:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, f"FD purity below threshold ({pure_x}/{dist_x})", 0, prev_rows, 0, False
+            return False, f"FD purity below threshold ({pure_x}/{dist_x})", 0, prev_rows, 0, False, []
 
         conn.execute(
             f"""
@@ -555,7 +589,7 @@ def _execute_step(
         )
         conn.execute("DROP TABLE IF EXISTS _qfd_fwd")
         conn.execute("DROP TABLE IF EXISTS _qfd_rev")
-        return True, None, affected, prev_rows, 0, False
+        return True, None, affected, prev_rows, 0, False, []
 
     if step.kind == "impute_dynamic":
         assert step.target_column is not None
@@ -575,7 +609,7 @@ def _execute_step(
             ).fetchone()
             if not mode_row or mode_row[0] is None:
                 conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-                return False, "No non-null values available for mode imputation", 0, prev_rows, 0, False
+                return False, "No non-null values available for mode imputation", 0, prev_rows, 0, False, []
             mode_val = str(mode_row[0])
             aff_row = conn.execute(
                 f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {qcol} IS NULL OR trim(CAST({qcol} AS VARCHAR)) = ''"
@@ -591,7 +625,7 @@ def _execute_step(
                 f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}",
                 [mode_val],
             )
-            return True, None, affected, prev_rows, 0, False
+            return True, None, affected, prev_rows, 0, False, []
 
         num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
         agg_sql = f"approx_quantile({num_expr}, 0.50)" if strat in ("median", "group_median") else f"AVG({num_expr})"
@@ -604,7 +638,7 @@ def _execute_step(
             global_fill = float(global_row[0]) if global_row and global_row[0] is not None and math.isfinite(float(global_row[0])) else None
             if global_fill is None:
                 conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-                return False, f"No numeric values available for {strat} imputation", 0, prev_rows, 0, False
+                return False, f"No numeric values available for {strat} imputation", 0, prev_rows, 0, False, []
             conn.execute(
                 f"""
                 CREATE OR REPLACE TEMP TABLE _qgrp_fill AS
@@ -632,7 +666,7 @@ def _execute_step(
                 [global_fill],
             )
             conn.execute("DROP TABLE IF EXISTS _qgrp_fill")
-            return True, None, affected, prev_rows, 0, False
+            return True, None, affected, prev_rows, 0, False, []
 
         is_int_col = _column_is_integer(conn, prev_table, step.target_column)
         val_row = conn.execute(
@@ -645,7 +679,7 @@ def _execute_step(
         )
         if fill_val is None:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, f"No non-null numeric values available for {strat} imputation", 0, prev_rows, 0, False
+            return False, f"No non-null numeric values available for {strat} imputation", 0, prev_rows, 0, False, []
 
         aff_row = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {prev_table} WHERE {num_expr} IS NULL").fetchone()
         affected = int(aff_row[0] or 0) if aff_row else 0
@@ -663,7 +697,7 @@ def _execute_step(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(select_list)} FROM {prev_table}",
             [fill_param],
         )
-        return True, None, affected, prev_rows, 0, False
+        return True, None, affected, prev_rows, 0, False, []
 
     if step.kind == "scale_numeric":
         assert step.target_column is not None
@@ -675,7 +709,7 @@ def _execute_step(
         ).fetchone()
         if not srow or srow[0] is None:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, "No numeric values available for scaling", 0, prev_rows, 0, False
+            return False, "No numeric values available for scaling", 0, prev_rows, 0, False, []
         min_v, max_v, avg_v, std_v = (float(x) if x is not None else 0.0 for x in srow)
         if step.scale_method == "minmax":
             span = max_v - min_v
@@ -691,7 +725,7 @@ def _execute_step(
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, ({expr}) AS {derived} FROM {prev_table}"
         )
-        return True, None, prev_rows, prev_rows, 0, False
+        return True, None, prev_rows, prev_rows, 0, False, []
 
     if step.kind == "bin_numeric":
         assert step.target_column is not None
@@ -715,7 +749,7 @@ def _execute_step(
                 cuts = [float(mm[0]) + step_w * i for i in range(1, n_bins)]
         if not cuts:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, "Insufficient variance for numeric binning", 0, prev_rows, 0, False
+            return False, "Insufficient variance for numeric binning", 0, prev_rows, 0, False, []
         case_parts = [f"WHEN {num_expr} IS NULL THEN NULL"]
         for i, cut in enumerate(cuts):
             case_parts.append(f"WHEN {num_expr} <= {cut} THEN {quote_sql_literal(labels[i])}")
@@ -723,7 +757,7 @@ def _execute_step(
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, (CASE {' '.join(case_parts)} END) AS {derived} FROM {prev_table}"
         )
-        return True, None, prev_rows, prev_rows, 0, False
+        return True, None, prev_rows, prev_rows, 0, False, []
 
     if step.kind == "encode_onehot":
         assert step.target_column is not None
@@ -740,7 +774,7 @@ def _execute_step(
         ).fetchall()
         if not cat_rows:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, "No categorical values found for one-hot encoding", 0, prev_rows, 0, False
+            return False, "No categorical values found for one-hot encoding", 0, prev_rows, 0, False, []
         oh_exprs: list[str] = []
         oh_params: list[str] = []
         used_derived: set[str] = set(cols)
@@ -758,16 +792,36 @@ def _execute_step(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, {', '.join(oh_exprs)} FROM {prev_table}",
             oh_params,
         )
-        return True, None, prev_rows, prev_rows, 0, False
+        return True, None, prev_rows, prev_rows, 0, False, []
 
     if step.kind == "dedup_exact":
-        with single_thread_copy(conn):
-            if not step.dedup_columns:
+        new_spills = []
+        if not step.dedup_columns and use_single_thread and spill_dir is not None and prev_rows > 250_000 and cols:
+            spill_dir.mkdir(parents=True, exist_ok=True)
+            k_buckets = 16 if prev_rows > 4_000_000 else 8
+            all_cols_sql = ", ".join(quote_raw_ident(c) for c in cols)
+            bucket_paths: list[Path] = []
+            with single_thread_copy(conn, enabled=True):
+                for b in range(k_buckets):
+                    bpq = spill_dir / f"{next_table}_b{b:02d}.parquet"
+                    conn.execute(
+                        f"COPY (SELECT DISTINCT * FROM {prev_table} WHERE (hash({all_cols_sql}) % {k_buckets}) = {b}) "
+                        f"TO {quote_sql_literal(bpq.as_posix())} "
+                        f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
+                        f"ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}')"
+                    )
+                    bucket_paths.append(bpq)
+            plist_sql = ", ".join(quote_sql_literal(p.as_posix()) for p in bucket_paths)
+            conn.execute(f"CREATE OR REPLACE TEMP VIEW {next_table} AS SELECT * FROM read_parquet([{plist_sql}])")
+            new_spills.extend(bucket_paths)
+        elif not step.dedup_columns:
+            with single_thread_copy(conn, enabled=use_single_thread):
                 conn.execute(
                     f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT DISTINCT * FROM {prev_table}"
                 )
-            else:
-                part_sql = ", ".join(quote_ident(c) for c in step.dedup_columns)
+        else:
+            part_sql = ", ".join(quote_ident(c) for c in step.dedup_columns)
+            with single_thread_copy(conn, enabled=use_single_thread):
                 conn.execute(
                     f"""
                     CREATE OR REPLACE TEMP TABLE {next_table} AS
@@ -776,7 +830,7 @@ def _execute_step(
                     """
                 )
         curr_rows = _table_count(conn, next_table)
-        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, True
+        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, True, new_spills
 
     if step.kind == "dedup_keys":
         part_sql = ", ".join(quote_ident(c) for c in step.dedup_columns)
@@ -784,7 +838,7 @@ def _execute_step(
         if step.order_by_column:
             direction = "ASC" if step.keep == "first" else "DESC"
             order_sql = f" ORDER BY {quote_ident(step.order_by_column)} {direction} NULLS LAST"
-        with single_thread_copy(conn):
+        with single_thread_copy(conn, enabled=use_single_thread):
             conn.execute(
                 f"""
                 CREATE OR REPLACE TEMP TABLE {next_table} AS
@@ -793,7 +847,7 @@ def _execute_step(
                 """
             )
         curr_rows = _table_count(conn, next_table)
-        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, True
+        return True, None, max(0, prev_rows - curr_rows), curr_rows, 0, True, []
 
     raise ValueError(f"Unsupported compiled step kind for rule {rule.id}: {step.kind}")
 
@@ -805,17 +859,19 @@ def _write_zstd_parquet(
     *,
     row_count: int,
     row_group_size: int,
+    use_single_thread: bool = True,
+    row_group_size_bytes: str = "16MB",
 ) -> list[Path]:
     """Export final table to Zstd-compressed Apache Parquet (single file or sharded)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if row_count > SHARD_ROW_THRESHOLD:
         shard_dir = out_dir / "parts"
         shard_dir.mkdir(parents=True, exist_ok=True)
-        with single_thread_copy(conn):
+        with single_thread_copy(conn, enabled=use_single_thread):
             conn.execute(
                 f"COPY {table_name} TO {quote_sql_literal(shard_dir.as_posix())} "
                 f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
-                "ROW_GROUP_SIZE_BYTES '16MB', FILE_SIZE_BYTES '256MB')"
+                f"ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}', FILE_SIZE_BYTES '256MB')"
             )
         paths = sorted(shard_dir.glob("*.parquet"))
         renamed: list[Path] = []
@@ -827,11 +883,11 @@ def _write_zstd_parquet(
         return renamed
 
     target = out_dir / "cleaned.parquet"
-    with single_thread_copy(conn):
+    with single_thread_copy(conn, enabled=use_single_thread):
         conn.execute(
             f"COPY {table_name} TO {quote_sql_literal(target.as_posix())} "
             f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
-            "ROW_GROUP_SIZE_BYTES '16MB')"
+            f"ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}')"
         )
     return [target]
 
@@ -954,6 +1010,9 @@ def _fuse_nonblocking_block(
     prev_rows: int,
     *,
     spill_dir: Path | None = None,
+    use_single_thread: bool = True,
+    row_group_size: int = 50_000,
+    row_group_size_bytes: str = "16MB",
 ) -> tuple[int, list[tuple[CompiledStep, bool, str | None, int, int]], Path | None]:
     """Fuse consecutive non-blocking transforms into ONE streaming DuckDB CTE -> Zstd Parquet spill."""
     cols = _table_columns(conn, prev_table)
@@ -1048,11 +1107,12 @@ def _fuse_nonblocking_block(
     if spill_dir is not None:
         spill_dir.mkdir(parents=True, exist_ok=True)
         spill_pq = spill_dir / f"{next_table}.parquet"
-        with single_thread_copy(conn):
+        with single_thread_copy(conn, enabled=use_single_thread):
             conn.execute(
                 f"COPY (WITH {', '.join(ctes)} SELECT * FROM {src}) "
                 f"TO {quote_sql_literal(spill_pq.as_posix())} "
-                "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')",
+                f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
+                f"ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}')",
                 params,
             )
         conn.execute(
@@ -1109,9 +1169,13 @@ def _step_is_batch_scalar_impute(step: CompiledStep) -> bool:
     return (
         step.kind == "impute_dynamic"
         and step.target_column is not None
-        and step.impute_strategy in ("median", "mean")
+        and step.impute_strategy in ("median", "mean", "mode")
         and not step.group_by
     )
+
+
+def _step_is_flag_or_batch_impute(step: CompiledStep) -> bool:
+    return step.kind == "flag_outliers_iqr" or _step_is_batch_scalar_impute(step)
 
 
 def _fuse_global_numeric_imputes(
@@ -1122,46 +1186,150 @@ def _fuse_global_numeric_imputes(
     prev_rows: int,
     *,
     spill_dir: Path | None = None,
+    use_single_thread: bool = True,
+    row_group_size: int = 50_000,
+    row_group_size_bytes: str = "16MB",
 ) -> tuple[int, list[tuple[CompiledStep, bool, str | None, int, int]], Path | None]:
-    """Compute scalar median/mean for consecutive global numeric imputes in 1 pass + 1 streaming write."""
-    cols = _table_columns(conn, prev_table)
-    agg_parts: list[str] = []
-    step_info: list[tuple[CompiledStep, str, str, bool]] = []
-    for step in block:
-        assert step.target_column is not None
-        qcol = quote_ident(step.target_column)
-        is_num = _column_is_numeric(conn, prev_table, step.target_column)
-        is_int = _column_is_integer(conn, prev_table, step.target_column)
-        num_expr = f"CAST({qcol} AS DOUBLE)" if is_num else safe_double_expr(qcol)
-        agg_sql = f"approx_quantile({num_expr}, 0.50)" if step.impute_strategy == "median" else f"AVG({num_expr})"
-        agg_parts.append(f"{agg_sql} FILTER (WHERE {num_expr} IS NOT NULL AND isfinite({num_expr}))")
-        agg_parts.append(f"COUNT(*) FILTER (WHERE {num_expr} IS NULL)::BIGINT")
-        step_info.append((step, qcol, num_expr, is_int))
+    """Run zero-copy IQR outlier flags + scalar median/mean/mode imputes in 1 streaming rewrite.
 
-    agg_row = conn.execute(f"SELECT {', '.join(agg_parts)} FROM {prev_table}").fetchone()
-    assert agg_row is not None
+    Guards MODE() memory by evaluating each mode sequentially (never simultaneous hash tables)
+    and sampling 250k rows when `prev_rows > 250_000`.
+    """
+    cols = _table_columns(conn, prev_table)
+    flag_steps = [s for s in block if s.kind == "flag_outliers_iqr" and s.target_column is not None and s.multiplier is not None]
+    num_steps = [s for s in block if s.kind == "impute_dynamic" and s.impute_strategy in ("median", "mean")]
+    mode_steps = [s for s in block if s.kind == "impute_dynamic" and s.impute_strategy == "mode"]
+
+    results_by_id: dict[str, tuple[bool, str | None, int, int]] = {}
+
+    if flag_steps:
+        q_aggs: list[str] = []
+        flag_meta: list[tuple[CompiledStep, str, str]] = []
+        for s in flag_steps:
+            assert s.target_column is not None and s.multiplier is not None
+            qc = quote_ident(s.target_column)
+            ne = f"CAST({qc} AS DOUBLE)" if _column_is_numeric(conn, prev_table, s.target_column) else safe_double_expr(qc)
+            q_aggs.extend(
+                [
+                    f"COUNT(*) FILTER (WHERE {ne} IS NOT NULL AND isfinite({ne}))::BIGINT",
+                    f"approx_quantile({ne}, 0.25) FILTER (WHERE {ne} IS NOT NULL AND isfinite({ne}))",
+                    f"approx_quantile({ne}, 0.75) FILTER (WHERE {ne} IS NOT NULL AND isfinite({ne}))",
+                ]
+            )
+            flag_meta.append((s, qc, ne))
+        qrow = conn.execute(f"SELECT {', '.join(q_aggs)} FROM {prev_table}").fetchone()
+        cnt_exprs: list[str] = []
+        cnt_params: list[float] = []
+        cnt_ids: list[str] = []
+        for i, (s, _, ne) in enumerate(flag_meta):
+            assert s.multiplier is not None
+            cnt = int(qrow[i * 3] or 0) if qrow else 0
+            p25 = float(qrow[i * 3 + 1]) if qrow and qrow[i * 3 + 1] is not None and math.isfinite(float(qrow[i * 3 + 1])) else None
+            p75 = float(qrow[i * 3 + 2]) if qrow and qrow[i * 3 + 2] is not None and math.isfinite(float(qrow[i * 3 + 2])) else None
+            if cnt < 4 or p25 is None or p75 is None or (p75 - p25) <= 0:
+                results_by_id[s.rule.id] = (False, "Insufficient numeric variance for IQR flagging", 0, 0)
+                continue
+            iqr = p75 - p25
+            low = p25 - s.multiplier * iqr
+            high = p75 + s.multiplier * iqr
+            cnt_exprs.append(f"COUNT(*) FILTER (WHERE {ne} IS NOT NULL AND isfinite({ne}) AND ({ne} < ? OR {ne} > ?))::BIGINT")
+            cnt_params.extend([low, high])
+            cnt_ids.append(s.rule.id)
+        if cnt_exprs:
+            crow = conn.execute(f"SELECT {', '.join(cnt_exprs)} FROM {prev_table}", cnt_params).fetchone()
+            for j, rid in enumerate(cnt_ids):
+                results_by_id[rid] = (True, None, int(crow[j] or 0) if crow else 0, 0)
+
+    if not num_steps and not mode_steps:
+        step_meta = [(s, *results_by_id.get(s.rule.id, (False, "Skipped", 0, 0))) for s in block]
+        return prev_rows, step_meta, None
 
     expr_by_col: dict[str, str] = {}
-    params_by_col: dict[str, int | float] = {}
-    step_meta: list[tuple[CompiledStep, bool, str | None, int, int]] = []
-    for i, (step, qcol, num_expr, is_int) in enumerate(step_info):
-        raw_fill = agg_row[i * 2]
-        null_cnt = int(agg_row[i * 2 + 1] or 0)
-        fill_val = float(raw_fill) if raw_fill is not None and math.isfinite(float(raw_fill)) else None
-        if fill_val is None:
-            step_meta.append((step, False, f"No non-null numeric values available for {step.impute_strategy} imputation", 0, 0))
-            continue
-        assert step.target_column is not None
-        if is_int:
-            params_by_col[step.target_column] = int(round(fill_val))
-            expr_by_col[step.target_column] = f"(COALESCE({qcol}, CAST(? AS BIGINT)))"
-        else:
-            params_by_col[step.target_column] = fill_val
-            expr_by_col[step.target_column] = f"(COALESCE({num_expr}, ?))"
-        step_meta.append((step, True, None, null_cnt, 0))
+    params_by_col: dict[str, int | float | str] = {}
+
+    if num_steps:
+        agg_parts: list[str] = []
+        step_info: list[tuple[CompiledStep, str, str, bool]] = []
+        for step in num_steps:
+            assert step.target_column is not None
+            qcol = quote_ident(step.target_column)
+            is_num = _column_is_numeric(conn, prev_table, step.target_column)
+            is_int = _column_is_integer(conn, prev_table, step.target_column)
+            num_expr = f"CAST({qcol} AS DOUBLE)" if is_num else safe_double_expr(qcol)
+            agg_sql = f"approx_quantile({num_expr}, 0.50)" if step.impute_strategy == "median" else f"AVG({num_expr})"
+            agg_parts.append(f"{agg_sql} FILTER (WHERE {num_expr} IS NOT NULL AND isfinite({num_expr}))")
+            agg_parts.append(f"COUNT(*) FILTER (WHERE {num_expr} IS NULL)::BIGINT")
+            step_info.append((step, qcol, num_expr, is_int))
+
+        agg_row = conn.execute(f"SELECT {', '.join(agg_parts)} FROM {prev_table}").fetchone()
+        assert agg_row is not None
+        for i, (step, qcol, num_expr, is_int) in enumerate(step_info):
+            raw_fill = agg_row[i * 2]
+            null_cnt = int(agg_row[i * 2 + 1] or 0)
+            fill_val = float(raw_fill) if raw_fill is not None and math.isfinite(float(raw_fill)) else None
+            if fill_val is None:
+                results_by_id[step.rule.id] = (False, f"No non-null numeric values available for {step.impute_strategy} imputation", 0, 0)
+                continue
+            assert step.target_column is not None
+            if is_int:
+                params_by_col[step.target_column] = int(round(fill_val))
+                expr_by_col[step.target_column] = f"(COALESCE({qcol}, CAST(? AS BIGINT)))"
+            else:
+                params_by_col[step.target_column] = fill_val
+                expr_by_col[step.target_column] = f"(COALESCE({num_expr}, ?))"
+            results_by_id[step.rule.id] = (True, None, null_cnt, 0)
+
+    if mode_steps:
+        mode_src = prev_table
+        created_mode_sample = False
+        if prev_rows > 250_000:
+            pct = min(100.0, (250_000 * 1.15 / max(1, prev_rows)) * 100.0)
+            mode_src = "_qmode_sample_250k"
+            mode_cols_sql = ", ".join(dict.fromkeys(quote_ident(s.target_column) for s in mode_steps if s.target_column))
+            conn.execute(
+                f"CREATE OR REPLACE TEMP TABLE {mode_src} AS "
+                f"SELECT {mode_cols_sql} FROM {prev_table} USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42) LIMIT 250000"
+            )
+            created_mode_sample = True
+        try:
+            mode_null_exprs: list[str] = []
+            mode_valid_steps: list[tuple[CompiledStep, str]] = []
+            for step in mode_steps:
+                assert step.target_column is not None
+                qcol = quote_ident(step.target_column)
+                mode_row = conn.execute(
+                    f"""
+                    SELECT CAST({qcol} AS VARCHAR), COUNT(*)::BIGINT AS cnt
+                    FROM {mode_src}
+                    WHERE {qcol} IS NOT NULL AND trim(CAST({qcol} AS VARCHAR)) <> ''
+                    GROUP BY 1
+                    ORDER BY cnt DESC, 1 ASC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if not mode_row or mode_row[0] is None:
+                    results_by_id[step.rule.id] = (False, "No non-null values available for mode imputation", 0, 0)
+                    continue
+                params_by_col[step.target_column] = str(mode_row[0])
+                expr_by_col[step.target_column] = (
+                    f"(CASE WHEN {qcol} IS NULL OR trim(CAST({qcol} AS VARCHAR)) = '' THEN ? ELSE CAST({qcol} AS VARCHAR) END)"
+                )
+                mode_null_exprs.append(f"COUNT(*) FILTER (WHERE {qcol} IS NULL OR trim(CAST({qcol} AS VARCHAR)) = '')::BIGINT")
+                mode_valid_steps.append((step, qcol))
+            if mode_valid_steps:
+                mrow = conn.execute(f"SELECT {', '.join(mode_null_exprs)} FROM {prev_table}").fetchone()
+                for j, (s, _) in enumerate(mode_valid_steps):
+                    results_by_id[s.rule.id] = (True, None, int(mrow[j] or 0) if mrow else 0, 0)
+        finally:
+            if created_mode_sample:
+                conn.execute(f"DROP TABLE IF EXISTS {mode_src}")
+
+    step_meta = [(s, *results_by_id.get(s.rule.id, (False, "Skipped", 0, 0))) for s in block]
+    if not expr_by_col:
+        return prev_rows, step_meta, None
 
     select_list: list[str] = []
-    params: list[int | float] = []
+    params: list[int | float | str] = []
     for c in cols:
         if c in expr_by_col:
             select_list.append(f"{expr_by_col[c]} AS {quote_ident(c)}")
@@ -1173,11 +1341,12 @@ def _fuse_global_numeric_imputes(
     if spill_dir is not None:
         spill_dir.mkdir(parents=True, exist_ok=True)
         spill_pq = spill_dir / f"{next_table}.parquet"
-        with single_thread_copy(conn):
+        with single_thread_copy(conn, enabled=use_single_thread):
             conn.execute(
                 f"COPY (SELECT {', '.join(select_list)} FROM {prev_table}) "
                 f"TO {quote_sql_literal(spill_pq.as_posix())} "
-                "(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 50000, ROW_GROUP_SIZE_BYTES '16MB')",
+                f"(FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE {int(row_group_size)}, "
+                f"ROW_GROUP_SIZE_BYTES '{row_group_size_bytes}')",
                 params,
             )
         conn.execute(
@@ -1205,6 +1374,7 @@ def _verify_quality_gates(
     fingerprint_before: DatasetFingerprint,
     quality_score_after: float,
     preverified_parquet: tuple[bool, int, bool] | None = None,
+    use_single_thread: bool = True,
 ) -> list[QualityGateResult]:
     """Run real DuckDB post-cleaning verification gates (0 LLM tokens)."""
     gates: list[QualityGateResult] = []
@@ -1235,7 +1405,7 @@ def _verify_quality_gates(
             mid = max(1, len(ordered_cols) // 2)
             h1_cols = ", ".join(quote_ident(c) for c in ordered_cols[:mid])
             h2_cols = ", ".join(quote_ident(c) for c in ordered_cols[mid:] or ordered_cols[:1])
-            with single_thread_copy(conn):
+            with single_thread_copy(conn, enabled=use_single_thread):
                 dup_row = conn.execute(
                     f"""
                     SELECT COUNT(*)::BIGINT - (
@@ -1557,6 +1727,9 @@ def run_execute_job(
                     files=files,
                     max_fingerprint_bytes=settings.fingerprint_max_bytes,
                     temp_dir=session.temp_dir,
+                    single_thread=settings.single_thread_copy,
+                    row_group_size=settings.duckdb_row_group_size,
+                    row_group_size_bytes=settings.duckdb_row_group_size_bytes,
                 )
             else:
                 build_unified_raw_view(
@@ -1565,7 +1738,14 @@ def run_execute_job(
                     files,
                     view_name="unified_raw",
                     temp_dir=session.temp_dir,
+                    single_thread=settings.single_thread_copy,
+                    row_group_size=settings.duckdb_row_group_size,
+                    row_group_size_bytes=settings.duckdb_row_group_size_bytes,
                 )
+
+            use_single_thread = settings.single_thread_copy
+            rg_size = settings.duckdb_row_group_size
+            rg_bytes = settings.duckdb_row_group_size_bytes
 
             initial_cols = _table_columns(conn, "unified_raw")
             rows_input = _table_count(conn, "unified_raw")
@@ -1592,7 +1772,7 @@ def run_execute_job(
                 )
 
             current_table = "unified_raw"
-            prev_spill_pq: Path | None = None
+            prev_spill_pqs: list[Path] = []
             curr_rows = rows_input
             rows_deduplicated = 0
             pii_values_masked = 0
@@ -1619,8 +1799,12 @@ def run_execute_job(
                         pass_delta = 0
                         for sub_i, bstep in enumerate(block):
                             next_table = f"_qstep_{block_start}_{pass_i}_{sub_i}"
-                            ap, sk_r, aff, next_rows, _, _ = _execute_step(
-                                conn, bstep, current_table, next_table, curr_rows
+                            ap, sk_r, aff, next_rows, _, _, new_spills = _execute_step(
+                                conn, bstep, current_table, next_table, curr_rows,
+                                use_single_thread=use_single_thread,
+                                row_group_size=rg_size,
+                                row_group_size_bytes=rg_bytes,
+                                spill_dir=session.temp_dir,
                             )
                             if ap:
                                 block_applied[bstep.rule.id] = True
@@ -1630,9 +1814,8 @@ def run_execute_job(
                                 block_reason[bstep.rule.id] = sk_r
                             if current_table.startswith("_qstep_"):
                                 _drop_temp_relation(conn, current_table)
-                                if prev_spill_pq is not None:
-                                    prev_spill_pq.unlink(missing_ok=True)
-                                    prev_spill_pq = None
+                                _unlink_spill_paths(prev_spill_pqs)
+                                prev_spill_pqs = new_spills
                             current_table = next_table
                             curr_rows = next_rows
                         if pass_delta == 0:
@@ -1677,15 +1860,24 @@ def run_execute_job(
                     new_spill_pq: Path | None = None
                     if len(block) == 1:
                         only = block[0]
-                        applied, skipped_reason, affected, next_rows, pii_delta, is_dedup = _execute_step(
-                            conn, only, current_table, next_table, curr_rows
+                        applied, skipped_reason, affected, next_rows, pii_delta, is_dedup, new_spills = _execute_step(
+                            conn, only, current_table, next_table, curr_rows,
+                            use_single_thread=use_single_thread,
+                            row_group_size=rg_size,
+                            row_group_size_bytes=rg_bytes,
+                            spill_dir=session.temp_dir,
                         )
                         block_results = [(only, applied, skipped_reason, affected, pii_delta)]
                         del is_dedup
                     else:
                         next_rows, block_results, new_spill_pq = _fuse_nonblocking_block(
-                            conn, block, current_table, next_table, curr_rows, spill_dir=session.temp_dir
+                            conn, block, current_table, next_table, curr_rows,
+                            spill_dir=session.temp_dir,
+                            use_single_thread=use_single_thread,
+                            row_group_size=rg_size,
+                            row_group_size_bytes=rg_bytes,
                         )
+                        new_spills = [new_spill_pq] if new_spill_pq is not None else []
 
                     for bstep, applied, skipped_reason, affected, pii_delta in block_results:
                         pii_values_masked += pii_delta
@@ -1709,39 +1901,38 @@ def run_execute_job(
                         )
                     if current_table.startswith("_qstep_"):
                         _drop_temp_relation(conn, current_table)
-                        if prev_spill_pq is not None:
-                            prev_spill_pq.unlink(missing_ok=True)
+                        _unlink_spill_paths(prev_spill_pqs)
                     current_table = next_table
-                    prev_spill_pq = new_spill_pq
+                    prev_spill_pqs = new_spills
                     curr_rows = next_rows
                     if progress_cb and total_steps > 0:
                         pct = 15 + int((idx / total_steps) * 50)
                         progress_cb(pct, "cleaning", f"Fused {len(block)} rule(s) in single streaming pass")
                     continue
 
-                if _step_is_batch_scalar_impute(step):
+                if _step_is_flag_or_batch_impute(step):
                     imp_start = idx
                     seen_imp_cols: set[str] = set()
-                    while idx < total_steps and _step_is_batch_scalar_impute(plan.steps[idx]):
-                        col_name = plan.steps[idx].target_column
-                        assert col_name is not None
-                        if col_name in seen_imp_cols or (idx - imp_start) >= 32:
+                    while idx < total_steps and _step_is_flag_or_batch_impute(plan.steps[idx]):
+                        cand = plan.steps[idx]
+                        if _step_is_batch_scalar_impute(cand):
+                            col_name = cand.target_column
+                            assert col_name is not None
+                            if col_name in seen_imp_cols:
+                                break
+                            seen_imp_cols.add(col_name)
+                        if (idx - imp_start) >= 48:
                             break
-                        seen_imp_cols.add(col_name)
                         idx += 1
                     block = plan.steps[imp_start:idx]
                     next_table = f"_qstep_{imp_start}"
-                    new_spill_pq = None
-                    if len(block) == 1:
-                        only = block[0]
-                        applied, skipped_reason, affected, next_rows, pii_delta, _ = _execute_step(
-                            conn, only, current_table, next_table, curr_rows
-                        )
-                        block_results = [(only, applied, skipped_reason, affected, pii_delta)]
-                    else:
-                        next_rows, block_results, new_spill_pq = _fuse_global_numeric_imputes(
-                            conn, block, current_table, next_table, curr_rows, spill_dir=session.temp_dir
-                        )
+                    next_rows, block_results, new_spill_pq = _fuse_global_numeric_imputes(
+                        conn, block, current_table, next_table, curr_rows,
+                        spill_dir=session.temp_dir,
+                        use_single_thread=use_single_thread,
+                        row_group_size=rg_size,
+                        row_group_size_bytes=rg_bytes,
+                    )
                     for bstep, applied, skipped_reason, affected, pii_delta in block_results:
                         pii_values_masked += pii_delta
                         executed_steps.append((bstep, applied))
@@ -1759,21 +1950,31 @@ def run_execute_job(
                                 rows_affected=affected,
                             )
                         )
-                    if current_table.startswith("_qstep_"):
-                        _drop_temp_relation(conn, current_table)
-                        if prev_spill_pq is not None:
-                            prev_spill_pq.unlink(missing_ok=True)
-                    current_table = next_table
-                    prev_spill_pq = new_spill_pq
+                    has_writes = any(_step_is_batch_scalar_impute(s) and ok for (s, ok, _, _, _) in block_results)
+                    if has_writes:
+                        if current_table.startswith("_qstep_"):
+                            _drop_temp_relation(conn, current_table)
+                            _unlink_spill_paths(prev_spill_pqs)
+                        current_table = next_table
+                        prev_spill_pqs = [new_spill_pq] if new_spill_pq is not None else []
                     curr_rows = next_rows
                     if progress_cb and total_steps > 0:
                         pct = 15 + int((idx / total_steps) * 50)
-                        progress_cb(pct, "cleaning", f"Batched {len(block)} numeric imputation rule(s) in 1 pass")
+                        msg = (
+                            f"Batched {len(block)} flag/imputation rule(s) in 1 pass"
+                            if has_writes
+                            else f"Flagged outliers across {len(block)} column(s) (zero-copy)"
+                        )
+                        progress_cb(pct, "cleaning", msg)
                     continue
 
                 next_table = f"_qstep_{idx}"
-                applied, skipped_reason, affected, next_rows, pii_delta, is_dedup = _execute_step(
-                    conn, step, current_table, next_table, curr_rows
+                applied, skipped_reason, affected, next_rows, pii_delta, is_dedup, new_spills = _execute_step(
+                    conn, step, current_table, next_table, curr_rows,
+                    use_single_thread=use_single_thread,
+                    row_group_size=rg_size,
+                    row_group_size_bytes=rg_bytes,
+                    spill_dir=session.temp_dir,
                 )
                 if is_dedup and applied:
                     rows_deduplicated += affected
@@ -1801,10 +2002,9 @@ def run_execute_job(
 
                 if current_table.startswith("_qstep_"):
                     _drop_temp_relation(conn, current_table)
-                    if prev_spill_pq is not None:
-                        prev_spill_pq.unlink(missing_ok=True)
-                        prev_spill_pq = None
+                    _unlink_spill_paths(prev_spill_pqs)
                 current_table = next_table
+                prev_spill_pqs = new_spills
                 curr_rows = next_rows
                 idx += 1
 
@@ -1830,7 +2030,9 @@ def run_execute_job(
                 current_table,
                 parquet_local_dir,
                 row_count=curr_rows,
-                row_group_size=settings.duckdb_row_group_size,
+                row_group_size=rg_size,
+                use_single_thread=use_single_thread,
+                row_group_size_bytes=rg_bytes,
             )
 
             output_artifacts: list[OutputArtifactFile] = []
@@ -1943,6 +2145,7 @@ def run_execute_job(
                 fingerprint_before=fingerprint,
                 quality_score_after=quality_score_after,
                 preverified_parquet=(shards_zstd_ok, shards_readback_rows, True),
+                use_single_thread=use_single_thread,
             )
 
             duckdb_version = duckdb.__version__

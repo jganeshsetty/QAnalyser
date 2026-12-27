@@ -78,7 +78,7 @@ class StrictCamelModel(BaseModel):
 # Enumerations mirroring packages/contracts/src/{jobs,fingerprint,recipe}.ts
 # ---------------------------------------------------------------------------
 
-SupportedFileFormat = Literal["csv", "tsv", "xlsx", "parquet", "jsonl", "json"]
+SupportedFileFormat = Literal["csv", "tsv", "xlsx", "parquet", "jsonl", "json", "zip", "gz"]
 
 EventLevel = Literal["info", "warning", "error", "metric"]
 
@@ -319,6 +319,13 @@ class DisguisedNullCount(StrictCamelModel):
     count: int = Field(ge=0)
 
 
+class ShapePatternCount(StrictCamelModel):
+    """Privacy-safe masked string shape (A/a/9 + punctuation only; count >= 5, max len 40)."""
+
+    pattern: str = Field(min_length=1, max_length=40)
+    count: int = Field(ge=5)
+
+
 class HistogramBin(StrictCamelModel):
     lower: float
     upper: float
@@ -378,6 +385,8 @@ class ColumnProfile(StrictCamelModel):
     is_key_candidate: bool = False
     is_empty_or_junk: bool = False
     has_fractional_values: bool = False
+    is_short_upper_code: bool = False
+    shape_patterns: list[ShapePatternCount] = Field(default_factory=list, max_length=6)
     pii_signals: list[PiiSignal] = Field(max_length=7)
     risk_level: Literal["low", "medium", "high", "critical"]
     risk_reasons: list[str] = Field(max_length=6)
@@ -445,6 +454,7 @@ class DatasetFingerprint(StrictCamelModel):
     unified_column_count: int = Field(ge=0)
     total_files: int = Field(gt=0)
     total_bytes: int = Field(ge=0)
+    is_sampled: bool = False
     empty_row_count: int = Field(default=0, ge=0)
     exact_duplicate_row_count: int = Field(ge=0)
     exact_duplicate_rate: float = Field(ge=0.0, le=1.0)
@@ -1008,6 +1018,8 @@ class InputManifestFile(StrictCamelModel):
     object_key: str = Field(min_length=1)
     etag: str | None = None
     client_sha256: str | None = None
+    parent_file_id: str | None = None
+    source_archive: str | None = None
 
     @field_validator("client_sha256")
     @classmethod

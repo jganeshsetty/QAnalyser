@@ -54,8 +54,15 @@ def quote_ident_readonly(name: str) -> str:
 
 
 @contextmanager
-def single_thread_copy(conn: duckdb.DuckDBPyConnection) -> Iterator[None]:
-    """Serialize DuckDB Parquet COPY writes to prevent multi-thread row-group buffer OOM."""
+def single_thread_copy(conn: duckdb.DuckDBPyConnection, *, enabled: bool = True) -> Iterator[None]:
+    """Serialize DuckDB Parquet COPY / DISTINCT writes on low-RAM hosts to prevent buffer OOM.
+
+    Strictly a Python control flag executing `SET threads = 1;` (never a SQL COPY keyword).
+    When `enabled=False` (>= 2 GiB DuckDB memory limit), keeps full worker parallelism.
+    """
+    if not enabled:
+        yield
+        return
     prev_row = conn.execute("SELECT current_setting('threads')").fetchone()
     prev_threads = max(1, int(prev_row[0])) if prev_row and prev_row[0] is not None else 1
     if prev_threads > 1:
@@ -126,6 +133,11 @@ class S3StorageBackend:
         self.bucket = settings.s3_bucket_name
         self.region = settings.aws_region
         self.endpoint_url = settings.s3_endpoint_url or None
+        from qengine.config import parse_memory_limit_bytes
+
+        mem_bytes = parse_memory_limit_bytes(settings.duckdb_memory_limit)
+        self._upload_concurrency = 8 if mem_bytes >= 4 * 1024 * 1024 * 1024 else 4
+        self._upload_chunk_bytes = 128 * 1024 * 1024 if mem_bytes >= 16 * 1024 * 1024 * 1024 else 64 * 1024 * 1024
         self._session = boto3.Session(region_name=self.region)
         s3_cfg = Config(
             signature_version="s3v4",
@@ -147,9 +159,9 @@ class S3StorageBackend:
 
         clean_key = sanitize_object_key(object_key)
         tx_cfg = TransferConfig(
-            multipart_threshold=64 * 1024 * 1024,
-            multipart_chunksize=64 * 1024 * 1024,
-            max_concurrency=4,
+            multipart_threshold=self._upload_chunk_bytes,
+            multipart_chunksize=self._upload_chunk_bytes,
+            max_concurrency=self._upload_concurrency,
             use_threads=True,
         )
         self._client.upload_file(
@@ -497,9 +509,288 @@ def materialize_robust_tabular_csv(
     return out_path if header is not None else None
 
 
-def build_reader_sql(uri: str, file_format: SupportedFileFormat, *, all_varchar: bool = True) -> str:
+def detect_inner_tabular_format(entry_name: str) -> SupportedFileFormat | None:
+    """Return supported tabular format for a filename (supports .gz double-extensions)."""
+    lower = entry_name.lower()
+    if lower.endswith((".csv.gz", ".tsv.gz", ".jsonl.gz", ".ndjson.gz", ".json.gz")):
+        return "gz"
+    if lower.endswith(".csv"):
+        return "csv"
+    if lower.endswith(".tsv"):
+        return "tsv"
+    if lower.endswith(".xlsx"):
+        return "xlsx"
+    if lower.endswith(".parquet"):
+        return "parquet"
+    if lower.endswith(".jsonl") or lower.endswith(".ndjson"):
+        return "jsonl"
+    if lower.endswith(".json"):
+        return "json"
+    return None
+
+
+@dataclass(frozen=True)
+class ZipEntrySummary:
+    relative_path: str
+    inner_format: SupportedFileFormat
+    compressed_bytes: int
+    uncompressed_bytes: int
+    compress_method: int
+
+
+@dataclass(frozen=True)
+class ZipInspectionResult:
+    archive_bytes: int
+    entries: list[ZipEntrySummary]
+    total_uncompressed_bytes: int
+    max_entry_uncompressed_bytes: int
+    estimated_parquet_bytes: int
+
+
+MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES = 250 * 1024 * 1024 * 1024
+MAX_ZIP_COMPRESSION_RATIO = 100.0
+_IGNORED_ZIP_BASENAMES = frozenset({".ds_store", "thumbs.db", "desktop.ini", ".gitkeep"})
+
+
+def _is_safe_zip_member_name(raw_name: str) -> str | None:
+    """Validate a ZIP member path; return None for directories/OS junk, raise on traversal."""
+    normalized = raw_name.replace("\\", "/")
+    if not normalized or normalized.endswith("/"):
+        return None
+    if "\x00" in normalized or any(ord(ch) < 32 or ord(ch) == 127 for ch in normalized):
+        raise ValueError(f"Control characters forbidden inside ZIP entry: {raw_name!r}")
+    if normalized.startswith("/") or ":" in normalized:
+        raise ValueError(f"Unsafe absolute/drive path inside ZIP entry: {raw_name!r}")
+    parts = [p for p in normalized.split("/") if p]
+    if not parts:
+        return None
+    for part in parts:
+        if part in (".", ".."):
+            raise ValueError(f"Path traversal forbidden inside ZIP entry: {raw_name!r}")
+    if parts[0] == "__MACOSX" or parts[-1].lower() in _IGNORED_ZIP_BASENAMES or parts[-1].startswith("._"):
+        return None
+    return "/".join(parts)
+
+
+def _validate_zip_entries(
+    archive_bytes: int,
+    raw_entries: list[tuple[str, int, int, int, bool, bool]],
+) -> ZipInspectionResult:
+    """Validate (name, comp_size, uncomp_size, method, is_encrypted, is_symlink) against bomb/traversal rules."""
+    entries: list[ZipEntrySummary] = []
+    total_uncomp = 0
+    max_entry = 0
+    est_parquet = 0
+    seen: set[str] = set()
+
+    for name, comp_sz, uncomp_sz, method, is_encrypted, is_symlink in raw_entries:
+        if is_symlink:
+            raise ValueError(f"Symbolic links are forbidden inside ZIP archive: {name!r}")
+        clean = _is_safe_zip_member_name(name)
+        if clean is None:
+            continue
+        if is_encrypted:
+            raise ValueError(f"Encrypted ZIP entries are not supported: {clean!r}")
+        if clean.lower().endswith(".zip"):
+            raise ValueError(f"Nested ZIP archives are not allowed: {clean!r}")
+        inner_fmt = detect_inner_tabular_format(clean)
+        if inner_fmt is None:
+            continue
+        if clean in seen:
+            continue
+        seen.add(clean)
+        if method not in (0, 8):
+            raise ValueError(
+                f"Unsupported ZIP compression method ({method}) for '{clean}'. "
+                "Re-zip using standard Deflate (method 8) or Store (method 0)."
+            )
+        if uncomp_sz < 0 or comp_sz < 0:
+            raise ValueError(f"Invalid size metadata inside ZIP entry: {clean!r}")
+        entries.append(ZipEntrySummary(clean, inner_fmt, comp_sz, uncomp_sz, method))
+        total_uncomp += uncomp_sz
+        if uncomp_sz > max_entry:
+            max_entry = uncomp_sz
+        if inner_fmt == "parquet":
+            est_parquet += uncomp_sz
+        elif inner_fmt == "gz":
+            est_parquet += int(uncomp_sz * 1.2)
+        else:
+            est_parquet += int(uncomp_sz * 0.35)
+
+    if not entries and not seen:
+        raise ValueError("ZIP archive contains no supported tabular files (csv, tsv, parquet, jsonl, json, xlsx, gz).")
+    if total_uncomp > MAX_ZIP_TOTAL_UNCOMPRESSED_BYTES:
+        raise ValueError(
+            f"ZIP uncompressed size ({total_uncomp / (1024 ** 3):.1f} GiB) exceeds 250 GiB safety ceiling."
+        )
+    if archive_bytes > 0 and total_uncomp > 100 * 1024 * 1024 and (total_uncomp / archive_bytes) > MAX_ZIP_COMPRESSION_RATIO:
+        raise ValueError(
+            f"Suspicious ZIP compression ratio ({total_uncomp / archive_bytes:.1f}x) rejected as potential ZIP bomb."
+        )
+    return ZipInspectionResult(
+        archive_bytes=archive_bytes,
+        entries=entries,
+        total_uncompressed_bytes=total_uncomp,
+        max_entry_uncompressed_bytes=max_entry,
+        estimated_parquet_bytes=est_parquet,
+    )
+
+
+def _parse_zip_central_directory_bytes(
+    archive_bytes: int,
+    cd_bytes: bytes,
+) -> ZipInspectionResult:
+    """Parse standard ZIP and ZIP64 Central Directory records without downloading file payloads."""
+    import struct
+
+    offset = 0
+    raw_entries: list[tuple[str, int, int, int, bool, bool]] = []
+    n = len(cd_bytes)
+    while offset + 46 <= n:
+        sig = cd_bytes[offset : offset + 4]
+        if sig != b"PK\x01\x02":
+            break
+        flags, method = struct.unpack_from("<HH", cd_bytes, offset + 8)
+        comp_sz, uncomp_sz, fname_len, extra_len, comment_len = struct.unpack_from("<IIHHH", cd_bytes, offset + 20)
+        ext_attr = struct.unpack_from("<I", cd_bytes, offset + 38)[0]
+        name_start = offset + 46
+        name_end = name_start + fname_len
+        extra_end = name_end + extra_len
+        rec_end = extra_end + comment_len
+        if rec_end > n:
+            raise ValueError("Truncated ZIP Central Directory entry.")
+        name = cd_bytes[name_start:name_end].decode("utf-8" if (flags & 0x800) else "cp437", errors="replace")
+        extra = cd_bytes[name_end:extra_end]
+        # Resolve ZIP64 Extended Information extra field (header ID 0x0001) when sizes are 0xFFFFFFFF.
+        if uncomp_sz == 0xFFFFFFFF or comp_sz == 0xFFFFFFFF:
+            ep = 0
+            while ep + 4 <= len(extra):
+                eid, esz = struct.unpack_from("<HH", extra, ep)
+                ep += 4
+                chunk = extra[ep : ep + esz]
+                ep += esz
+                if eid == 0x0001:
+                    cp = 0
+                    if uncomp_sz == 0xFFFFFFFF and cp + 8 <= len(chunk):
+                        uncomp_sz = struct.unpack_from("<Q", chunk, cp)[0]
+                        cp += 8
+                    if comp_sz == 0xFFFFFFFF and cp + 8 <= len(chunk):
+                        comp_sz = struct.unpack_from("<Q", chunk, cp)[0]
+                    break
+        is_encrypted = bool(flags & 0x1)
+        is_symlink = ((ext_attr >> 16) & 0o170000) == 0o120000
+        raw_entries.append((name, int(comp_sz), int(uncomp_sz), int(method), is_encrypted, is_symlink))
+        offset = rec_end
+
+    return _validate_zip_entries(archive_bytes, raw_entries)
+
+
+def _locate_zip_cd_range(tail_bytes: bytes, total_size: int) -> tuple[int, int]:
+    """Locate (cd_offset, cd_size) from the ZIP tail bytes, supporting ZIP64 EOCD."""
+    import struct
+
+    eocd_pos = tail_bytes.rfind(b"PK\x05\x06")
+    if eocd_pos < 0 or eocd_pos + 22 > len(tail_bytes):
+        raise ValueError("Invalid ZIP file: End of Central Directory (EOCD) record not found.")
+    cd_size, cd_offset = struct.unpack_from("<II", tail_bytes, eocd_pos + 12)
+    if cd_size == 0xFFFFFFFF or cd_offset == 0xFFFFFFFF:
+        loc_pos = eocd_pos - 20
+        if loc_pos < 0 or tail_bytes[loc_pos : loc_pos + 4] != b"PK\x06\x07":
+            raise ValueError("Invalid ZIP64 archive: EOCD locator not found.")
+        zip64_eocd_offset = struct.unpack_from("<Q", tail_bytes, loc_pos + 8)[0]
+        tail_start = total_size - len(tail_bytes)
+        rel = zip64_eocd_offset - tail_start
+        if rel < 0 or rel + 56 > len(tail_bytes) or tail_bytes[rel : rel + 4] != b"PK\x06\x06":
+            raise ValueError("ZIP64 EOCD record lies outside fetched tail window.")
+        cd_size, cd_offset = struct.unpack_from("<QQ", tail_bytes, rel + 40)
+    if cd_offset + cd_size > total_size:
+        raise ValueError("Corrupt ZIP Central Directory bounds.")
+    return int(cd_offset), int(cd_size)
+
+
+def inspect_zip_via_s3_range(storage: S3StorageBackend, object_key: str, total_size: int) -> ZipInspectionResult:
+    """Inspect a ZIP (including ZIP64) Central Directory directly on S3 via HTTP Range GET."""
+    clean_key = sanitize_object_key(object_key)
+    tail_len = min(total_size, 65_557 + 128)
+    tail_start = max(0, total_size - tail_len)
+    resp = storage._client.get_object(
+        Bucket=storage.bucket,
+        Key=clean_key,
+        Range=f"bytes={tail_start}-{total_size - 1}",
+    )
+    tail_bytes = resp["Body"].read()
+    cd_offset, cd_size = _locate_zip_cd_range(tail_bytes, total_size)
+    if cd_size > 64 * 1024 * 1024:
+        raise ValueError("ZIP Central Directory exceeds 64 MiB safety ceiling.")
+    cd_resp = storage._client.get_object(
+        Bucket=storage.bucket,
+        Key=clean_key,
+        Range=f"bytes={cd_offset}-{cd_offset + cd_size - 1}",
+    )
+    cd_bytes = cd_resp["Body"].read()
+    return _parse_zip_central_directory_bytes(total_size, cd_bytes)
+
+
+def inspect_zip_local(zip_path: Path) -> ZipInspectionResult:
+    """Inspect a local ZIP (including ZIP64) Central Directory safely without extracting."""
+    total_size = zip_path.stat().st_size
+    with zip_path.open("rb") as fh:
+        tail_len = min(total_size, 65_557 + 128)
+        fh.seek(max(0, total_size - tail_len))
+        tail_bytes = fh.read(tail_len)
+        cd_offset, cd_size = _locate_zip_cd_range(tail_bytes, total_size)
+        if cd_size > 64 * 1024 * 1024:
+            raise ValueError("ZIP Central Directory exceeds 64 MiB safety ceiling.")
+        fh.seek(cd_offset)
+        cd_bytes = fh.read(cd_size)
+    return _parse_zip_central_directory_bytes(total_size, cd_bytes)
+
+
+def extract_zip_member_streaming(zip_path: Path, member_rel_path: str, dest_path: Path) -> Path:
+    """Stream-extract one validated ZIP member to disk (16 MiB buffer; catches unsupported codecs)."""
+    import zipfile
+
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        matched_info = None
+        for info in zf.infolist():
+            clean = _is_safe_zip_member_name(info.filename)
+            if clean == member_rel_path:
+                matched_info = info
+                break
+        if matched_info is None:
+            raise ValueError(f"ZIP entry not found: {member_rel_path!r}")
+        if matched_info.flag_bits & 0x1:
+            raise ValueError(f"Encrypted ZIP entry rejected: {member_rel_path!r}")
+        try:
+            with zf.open(matched_info, "r") as src_fh, dest_path.open("wb") as out_fh:
+                shutil.copyfileobj(src_fh, out_fh, length=16 * 1024 * 1024)
+        except NotImplementedError as exc:
+            raise ValueError(
+                f"ZIP entry '{member_rel_path}' uses an unsupported compression codec (e.g., Deflate64/Zstd). "
+                "Please re-zip using standard Deflate."
+            ) from exc
+    return dest_path
+
+
+def build_reader_sql(
+    uri: str,
+    file_format: SupportedFileFormat,
+    *,
+    all_varchar: bool = True,
+    source_name: str | None = None,
+) -> str:
     """Return a DuckDB table function SQL expression for reading one source file."""
     lit = quote_sql_literal(uri)
+    if file_format == "gz":
+        probe = (source_name or uri).lower()
+        if probe.endswith(".tsv.gz"):
+            return build_reader_sql(uri, "tsv", all_varchar=all_varchar)
+        if probe.endswith((".jsonl.gz", ".ndjson.gz")):
+            return build_reader_sql(uri, "jsonl", all_varchar=all_varchar)
+        if probe.endswith(".json.gz"):
+            return build_reader_sql(uri, "json", all_varchar=all_varchar)
+        return build_reader_sql(uri, "csv", all_varchar=all_varchar)
     if file_format == "csv":
         if all_varchar:
             return (

@@ -22,9 +22,10 @@ PII_PATTERNS: dict[PiiType, str] = {
     ),
     "ssn": r"(?:^|[^\d])\d{3}-\d{2}-\d{4}(?:$|[^\d])",
     "credit_card": (
-        r"(?:^|[^\d])(?:4\d{3}|5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720|6011|65\d{2})"
-        r"[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}(?:$|[^\d])"
-        r"|(?:^|[^\d])3[47]\d{2}[\s\-]?\d{6}[\s\-]?\d{5}(?:$|[^\d])"
+        # Reject decimal prefixes/suffixes (e.g. GPS coordinates 40.1089100000000012).
+        r"(?:^|[^\d.])(?:4\d{3}|5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720|6011|65\d{2})"
+        r"[\s\-]?\d{4}[\s\-]?\d{4}[\s\-]?\d{4}(?:$|[^\d.])"
+        r"|(?:^|[^\d.])3[47]\d{2}[\s\-]?\d{6}[\s\-]?\d{5}(?:$|[^\d.])"
     ),
     "ip_address": (
         r"(?:^|[^\d.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}"
@@ -41,6 +42,32 @@ PII_PATTERNS: dict[PiiType, str] = {
         r"|(?i:(?:api[_-]?key|secret|access[_-]?token)[=:\s]+[A-Za-z0-9_\-]{20,}))"
     ),
 }
+
+def is_valid_luhn(digits: str) -> bool:
+    """Validate payment-card Luhn checksum (13-19 ASCII digits)."""
+    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    total = 0
+    for idx, ch in enumerate(reversed(digits)):
+        d = ord(ch) - 48
+        if idx % 2 == 1:
+            d *= 2
+            if d > 9:
+                d -= 9
+        total += d
+    return total % 10 == 0
+
+
+def duckdb_luhn_sql_expr(str_expr: str) -> str:
+    """Pure-SQL vectorized DuckDB Luhn checksum check (0 raw PII leaves DuckDB)."""
+    d = f"regexp_replace({str_expr}, '[^0-9]', '', 'g')"
+    terms: list[str] = []
+    for pos in range(1, 20):
+        digit = f"CAST(substring({d}, length({d}) - {pos - 1}, 1) AS INTEGER)"
+        weighted = f"(CASE WHEN {digit} * 2 > 9 THEN {digit} * 2 - 9 ELSE {digit} * 2 END)" if (pos % 2 == 0) else digit
+        terms.append(f"(CASE WHEN length({d}) >= {pos} THEN {weighted} ELSE 0 END)")
+    return f"(length({d}) BETWEEN 13 AND 19 AND ({' + '.join(terms)}) % 10 = 0)"
+
 
 # Tokenized column-name heuristics (exact token or compound phrase match avoids
 # false positives like 'shipping' matching 'ip' or 'business' matching 'sin').

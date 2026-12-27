@@ -46,9 +46,12 @@ export interface UploadDropzoneProps {
 const FORMAT_LABELS: Record<string, string> = {
   csv: "CSV",
   tsv: "TSV",
+  xlsx: "Excel",
   parquet: "Parquet",
   jsonl: "JSONL",
   json: "JSON",
+  zip: "ZIP",
+  gz: "GZIP",
 };
 
 function inferDatasetName(files: SelectedLocalFile[]): string | undefined {
@@ -180,7 +183,7 @@ export function UploadDropzone({
               ref={fileInputRef}
               type="file"
               multiple
-              accept=".csv,.tsv,.parquet,.jsonl,.ndjson,.json"
+              accept=".csv,.tsv,.xlsx,.parquet,.jsonl,.ndjson,.json,.zip,.gz"
               onChange={onFileInputChange}
               className="hidden"
               aria-hidden="true"
@@ -217,7 +220,10 @@ export function UploadDropzone({
                   : "Drop files or nested dataset folders"}
             </p>
             <p className="mt-1 text-sm text-ink-muted">
-              Supports CSV, TSV, Parquet, JSONL, and JSON · Nested paths preserved
+              Supports CSV, TSV, Parquet, JSONL, JSON, Excel (.xlsx), ZIP, and .gz · Nested paths preserved
+            </p>
+            <p className="mt-1 text-xs text-ink-muted/90">
+              Tip: ZIP CSV/TSV/JSON folders (standard Deflate) for 3×–5× faster upload; upload Parquet directly.
             </p>
 
             <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
