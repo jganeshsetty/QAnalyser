@@ -146,6 +146,30 @@ export function App() {
 
   // Recipe review & tab state
   const [activeTab, setActiveTab] = React.useState<DetailTab>("health");
+  const pipelineRef = React.useRef<HTMLDivElement | null>(null);
+  const tabsRef = React.useRef<HTMLDivElement | null>(null);
+  const lastGuidedStatusRef = React.useRef<string | null>(null);
+
+  const jumpToTab = React.useCallback((tab: DetailTab) => {
+    setActiveTab(tab);
+    requestAnimationFrame(() => {
+      tabsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    });
+  }, []);
+
+  React.useEffect(() => {
+    const status = jobDetail?.job.status;
+    const jobId = jobDetail?.job.id;
+    if (!status || !jobId) return;
+    const key = `${jobId}:${status}`;
+    if (lastGuidedStatusRef.current === key) return;
+    lastGuidedStatusRef.current = key;
+    if (status === "completed") {
+      tabsRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    } else {
+      pipelineRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [jobDetail?.job.id, jobDetail?.job.status]);
   const [draftRules, setDraftRules] = React.useState<CleaningRule[]>([]);
   const [approving, setApproving] = React.useState(false);
   const [approveError, setApproveError] = React.useState<string | null>(null);
@@ -752,27 +776,30 @@ export function App() {
                   )}
 
                   {jobDetail && (
-                    <PipelineTracker
-                      job={jobDetail.job}
-                      events={jobEvents}
-                      fingerprint={jobDetail.fingerprint}
-                      rules={
-                        draftRules.length > 0
-                          ? draftRules
-                          : jobDetail.recipe?.recipe.rules ?? null
-                      }
-                      audit={jobDetail.audit}
-                      isPolling={isPolling}
-                      onCancelJob={() => {
-                        void handleCancelActiveJob();
-                      }}
-                      cancelling={cancelling}
-                      onOpenReviewTab={() => setActiveTab("recipe")}
-                    />
+                    <div ref={pipelineRef} className="scroll-mt-20">
+                      <PipelineTracker
+                        job={jobDetail.job}
+                        events={jobEvents}
+                        fingerprint={jobDetail.fingerprint}
+                        rules={
+                          draftRules.length > 0
+                            ? draftRules
+                            : jobDetail.recipe?.recipe.rules ?? null
+                        }
+                        audit={jobDetail.audit}
+                        isPolling={isPolling}
+                        onCancelJob={() => {
+                          void handleCancelActiveJob();
+                        }}
+                        cancelling={cancelling}
+                        onOpenReviewTab={() => jumpToTab("recipe")}
+                      />
+                    </div>
                   )}
 
                   {jobDetail && (hasReport || hasRecipe || hasFingerprint) && (
-                    <Tabs
+                    <div id="job-detail-tabs" ref={tabsRef} className="scroll-mt-20">
+                      <Tabs
                       value={
                         (activeTab === "report" && hasReport) ||
                         (activeTab === "recipe" && hasRecipe) ||
@@ -857,6 +884,7 @@ export function App() {
                         </TabsContent>
                       )}
                     </Tabs>
+                    </div>
                   )}
                 </div>
               )}

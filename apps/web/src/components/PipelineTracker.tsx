@@ -287,7 +287,18 @@ export function PipelineTracker({
           <div className="space-y-4 border-y border-[var(--divider-soft)] py-6">
             <ol className="grid grid-cols-2 gap-4 sm:grid-cols-4">
               {fourStage.stages.map((st) => (
-                <li key={st.id} className="flex items-start gap-3 min-w-0">
+                <li
+                  key={st.id}
+                  onClick={() => {
+                    if (st.id === "clean") {
+                      onOpenReviewTab?.();
+                    } else {
+                      document.getElementById("job-detail-tabs")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }
+                  }}
+                  className="flex items-start gap-3 min-w-0 cursor-pointer hover:opacity-80 transition-opacity"
+                  title="Click to jump to this section"
+                >
                   <span
                     className={cn(
                       "mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center font-mono text-[10px] font-medium",

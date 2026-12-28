@@ -13,6 +13,7 @@ export interface PreflightPreferences {
   goal: AnalysisGoal;
   outlierPolicy: OutlierPreference;
   columnRenames: Record<string, string>;
+  excludedColumns?: string[];
   savedAt: string;
 }
 

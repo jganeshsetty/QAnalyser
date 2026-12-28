@@ -266,10 +266,10 @@ export function PreflightIntakePanel({
           <Collapsible open={renamesOpen} onOpenChange={setRenamesOpen}>
             <CollapsibleTrigger className="inline-flex min-h-10 sm:min-h-8 items-center gap-1.5 rounded-none border border-border bg-surface-solid px-3 text-xs font-medium text-ink hover:border-border-strong">
               <Edit3 className="h-3.5 w-3.5 text-ink" aria-hidden="true" />
-              {renamesOpen ? "Hide column rename overrides" : "Customize column renames (optional)"}
-              {Object.keys(preferences.columnRenames).length > 0 && (
+              {renamesOpen ? "Hide column options" : "Customize or exclude columns (optional)"}
+              {(Object.keys(preferences.columnRenames).length > 0 || (preferences.excludedColumns?.length ?? 0) > 0) && (
                 <Badge variant="accent" className="ml-1 px-1.5 py-0 text-[10px]">
-                  {Object.keys(preferences.columnRenames).length} set
+                  {Object.keys(preferences.columnRenames).length + (preferences.excludedColumns?.length ?? 0)} set
                 </Badge>
               )}
             </CollapsibleTrigger>
@@ -277,20 +277,43 @@ export function PreflightIntakePanel({
               {allCols.slice(0, 18).map((col, idx) => {
                 const draft = preferences.columnRenames[col.name] ?? "";
                 const invalid = draft.trim().length > 0 && !isValidSafeColumnName(draft);
+                const excluded = (preferences.excludedColumns ?? []).includes(col.name);
+                const toggleExclude = () => {
+                  const prev = preferences.excludedColumns ?? [];
+                  const next = excluded ? prev.filter((c) => c !== col.name) : [...prev, col.name];
+                  onChangePreferences({
+                    ...preferences,
+                    excludedColumns: next,
+                    savedAt: new Date().toISOString(),
+                  });
+                };
                 return (
-                  <div key={col.name} className="space-y-1">
-                    <label
-                      htmlFor={`rename-${idx}`}
-                      className="block truncate font-mono text-[11px] text-ink-muted"
-                    >
-                      {col.name}
-                    </label>
+                  <div key={col.name} className={cn("space-y-1", excluded && "opacity-55")}>
+                    <div className="flex items-center justify-between gap-2">
+                      <label
+                        htmlFor={`rename-${idx}`}
+                        className={cn("block truncate font-mono text-[11px] text-ink-muted", excluded && "line-through")}
+                      >
+                        {col.name}
+                      </label>
+                      <label className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={!excluded}
+                          onChange={toggleExclude}
+                          aria-label={`Include ${col.name}`}
+                          className="h-3 w-3 accent-accent"
+                        />
+                        Keep
+                      </label>
+                    </div>
                     <input
                       id={`rename-${idx}`}
                       type="text"
+                      disabled={excluded}
                       value={draft}
                       onChange={(e) => setRename(col.name, e.target.value)}
-                      placeholder={suggestSnakeHeader(col.name, idx)}
+                      placeholder={excluded ? "Excluded" : suggestSnakeHeader(col.name, idx)}
                       className={cn(
                         "min-h-10 sm:min-h-8 w-full rounded-none border bg-surface-solid px-2.5 font-mono text-xs text-ink placeholder:text-ink-muted/60 focus:outline-none",
                         invalid

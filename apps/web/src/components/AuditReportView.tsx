@@ -103,6 +103,7 @@ export function AuditReportView({
   const [rulesOpen, setRulesOpen] = React.useState(false);
   const [techOpen, setTechOpen] = React.useState(false);
   const [showSkippedRules, setShowSkippedRules] = React.useState(false);
+  const [analystNotes, setAnalystNotes] = React.useState("");
 
   const ensureDownloadUrls = React.useCallback(async () => {
     if (downloads) return downloads;
@@ -636,6 +637,24 @@ export function AuditReportView({
             </CollapsibleContent>
           </Collapsible>
         </Card>
+
+        {/* Editable Analyst Notes (included in Print / PDF export) */}
+        <Card className="p-4 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="analyst-notes-input" className="text-sm font-medium text-ink">
+              Analyst notes (optional)
+            </label>
+            <span className="text-[11px] text-ink-muted">Included in Print / PDF export</span>
+          </div>
+          <textarea
+            id="analyst-notes-input"
+            rows={3}
+            value={analystNotes}
+            onChange={(e) => setAnalystNotes(e.target.value)}
+            placeholder="Add context, observations, or sign-off notes for your PDF report..."
+            className="w-full rounded-none border border-border-strong bg-surface-solid px-3 py-2 text-xs text-ink placeholder:text-ink-muted/60 focus:border-accent focus:outline-none"
+          />
+        </Card>
       </div>
       </div>
 
@@ -652,6 +671,13 @@ export function AuditReportView({
                 : `${formatCount(audit.metrics.filesInput)} file(s)`}
             </p>
           </div>
+
+          {analystNotes.trim().length > 0 && (
+            <div className="border border-border p-3 text-[11px]">
+              <p className="font-mono text-[9px] uppercase text-ink-muted mb-1">Analyst Notes</p>
+              <p className="whitespace-pre-wrap text-ink">{analystNotes.trim()}</p>
+            </div>
+          )}
 
           <div className="grid grid-cols-4 gap-3 border border-border p-3 text-[11px]">
             <div>

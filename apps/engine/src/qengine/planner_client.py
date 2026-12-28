@@ -52,12 +52,12 @@ _DEFAULT_DATE_INPUT_FORMATS: list[AllowedDateFormat] = list(
 )
 
 _DEFAULT_MASK_BY_PII = {
-    "email": "mask_partial",
-    "phone": "mask_partial",
-    "ssn": "mask_partial",
-    "credit_card": "mask_partial",
-    "ip_address": "mask_partial",
-    "date_of_birth": "mask_partial",
+    "email": "hash_sha256_salted",
+    "phone": "hash_sha256_salted",
+    "ssn": "hash_sha256_salted",
+    "credit_card": "hash_sha256_salted",
+    "ip_address": "hash_sha256_salted",
+    "date_of_birth": "hash_sha256_salted",
     "api_key": "redact_static",
 }
 
