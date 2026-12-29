@@ -984,6 +984,26 @@ class StoragePolicy(StrictCamelModel):
     egress_cost_usd: Literal[0] = 0
 
 
+class CriticSummary(StrictCamelModel):
+    status: Literal[
+        "approved",
+        "revised",
+        "max_iterations_reached",
+        "skipped_no_key",
+        "skipped_rate_limited",
+        "skipped_error",
+    ]
+    provider: Literal["gemini", "none"]
+    model: str | None = None
+    iterations: int = Field(ge=0, le=5)
+    issues_found: list[str] = Field(default_factory=list, max_length=30)
+    applied_patches: list[str] = Field(default_factory=list, max_length=30)
+    rejected_patches: list[str] = Field(default_factory=list, max_length=30)
+    document_only: list[str] = Field(default_factory=list, max_length=30)
+    notes: str = Field(default="", max_length=1000)
+    raw_rows_sent_to_llm: Literal[0] = 0
+
+
 class ComplianceAuditReport(StrictCamelModel):
     schema_version: Literal["1.0"] = "1.0"
     job_id: str = Field(min_length=1)
@@ -1001,6 +1021,7 @@ class ComplianceAuditReport(StrictCamelModel):
     bundle_file: BundleArtifactFile | None = None
     column_diffs: list[ColumnDiffSummary] = Field(default_factory=list, max_length=256)
     compliance_summary: str = Field(min_length=4, max_length=1200)
+    critic_summary: CriticSummary | None = None
     storage_policy: StoragePolicy = Field(default_factory=StoragePolicy)
 
     @field_validator("generated_at", "expires_at")

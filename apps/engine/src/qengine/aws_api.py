@@ -39,7 +39,7 @@ from qengine.batch import (
 from qengine.cloudfront import sign_cloudfront_download_url
 from qengine.compiler import UnsafeRecipeError
 from qengine.config import EngineSettings
-from qengine.executor import run_execute_job
+from qengine.critic import run_execute_with_critic
 from qengine.lineage import canonical_json_bytes, sha256_bytes
 from qengine.models import (
     CleaningRecipe,
@@ -461,7 +461,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
 
         try:
-            res = run_execute_job(
+            res = run_execute_with_critic(
                 cfg,
                 storage,
                 job_id=job_id,
@@ -637,7 +637,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             "status": "ok",
             "environment": cfg.environment,
             "storageMode": mode,
-            "llmProvider": "none",
+            "llmProvider": cfg.llm_provider,
             "engineConfigured": True,
             "engineVersion": cfg.engine_version,
             "duckdbVersion": duckdb.__version__,

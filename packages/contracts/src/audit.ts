@@ -77,6 +77,29 @@ export const AppliedRuleAuditSchema = z
   .strict();
 export type AppliedRuleAudit = z.infer<typeof AppliedRuleAuditSchema>;
 
+export const CriticSummarySchema = z
+  .object({
+    status: z.enum([
+      "approved",
+      "revised",
+      "max_iterations_reached",
+      "skipped_no_key",
+      "skipped_rate_limited",
+      "skipped_error",
+    ]),
+    provider: z.enum(["gemini", "none"]),
+    model: z.string().nullable(),
+    iterations: z.number().int().nonnegative().max(5),
+    issuesFound: z.array(z.string().max(400)).max(30),
+    appliedPatches: z.array(z.string().max(400)).max(30),
+    rejectedPatches: z.array(z.string().max(400)).max(30),
+    documentOnly: z.array(z.string().max(400)).max(30),
+    notes: z.string().max(1000),
+    rawRowsSentToLlm: z.literal(0),
+  })
+  .strict();
+export type CriticSummary = z.infer<typeof CriticSummarySchema>;
+
 export const ComplianceAuditReportSchema = z
   .object({
     schemaVersion: z.literal("1.0"),
@@ -132,6 +155,7 @@ export const ComplianceAuditReportSchema = z
     bundleFile: BundleArtifactFileSchema.nullable().optional(),
     columnDiffs: z.array(ColumnDiffSummarySchema).max(256).default([]),
     complianceSummary: z.string().min(4).max(1200),
+    criticSummary: CriticSummarySchema.nullable().optional(),
     storagePolicy: z
       .object({
         storageClass: z.literal("Standard"),

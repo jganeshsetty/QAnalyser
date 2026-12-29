@@ -15,7 +15,7 @@ from typing import Callable
 
 import duckdb
 
-from qengine.compiler import CompiledStep, compile_recipe, quote_ident, quote_raw_ident
+from qengine.compiler import CompiledPlan, CompiledStep, compile_recipe, quote_ident, quote_raw_ident
 from qengine.config import EngineSettings
 from qengine.lineage import build_audit_report, canonical_json_bytes, sha256_file_streaming
 from qengine.models import (
@@ -25,6 +25,7 @@ from qengine.models import (
     CleaningRecipe,
     ColumnDiffSummary,
     ComplianceAuditReport,
+    CriticSummary,
     CsvArtifactFile,
     DatasetFingerprint,
     InputManifestFile,
@@ -55,6 +56,10 @@ MAX_CSV_EXPORT_ROWS = 500_000
 MAX_CSV_PARQUET_BYTES = 30 * 1024 * 1024  # 30 MiB Parquet safety cap for t4g.micro disk
 MAX_BUNDLE_INPUT_BYTES = 150 * 1024 * 1024  # 150 MiB total payload cap for ZIP streaming
 ProgressFn = Callable[[int, str, str], None]
+CriticHookFn = Callable[
+    [ComplianceAuditReport, DatasetFingerprint, CompiledPlan],
+    tuple[CriticSummary | None, bool, CleaningRecipe | None],
+]
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,8 @@ class ExecuteResult:
     csv_path: Path | None
     bundle_path: Path | None
     report_path: Path | None
+    rerun_requested: bool = False
+    next_recipe: CleaningRecipe | None = None
 
 
 def _table_count(conn: duckdb.DuckDBPyConnection, table_name: str) -> int:
@@ -1750,6 +1757,7 @@ def run_execute_job(
     artifact_prefix: str | None = None,
     local_output_dir: Path | None = None,
     progress_cb: ProgressFn | None = None,
+    post_duckdb_critic_fn: CriticHookFn | None = None,
 ) -> ExecuteResult:
     """Execute 5-phase cleaning, triple export (Parquet + CSV + ZIP), gates, and SHA-256 lineage."""
     started = time.perf_counter()
@@ -2089,6 +2097,12 @@ def run_execute_job(
             stream_delete_shards = (local_output_dir is None) and (
                 sum(p.stat().st_size for p in parquet_paths) > MAX_BUNDLE_INPUT_BYTES
             )
+            defer_upload = (
+                local_output_dir is None
+                and post_duckdb_critic_fn is not None
+                and not stream_delete_shards
+            )
+            pending_uploads: list[tuple[Path, str, str]] = []
             for p in parquet_paths:
                 size_bytes = p.stat().st_size
                 bytes_output_parquet += size_bytes
@@ -2106,10 +2120,13 @@ def run_execute_job(
                         shards_zstd_ok = False
                 obj_key = sanitize_object_key(f"{out_prefix}/{p.name}")
                 if local_output_dir is None:
-                    storage.put_file(p, obj_key, "application/vnd.apache.parquet")
-                    if stream_delete_shards:
-                        # Reclaim local EBS immediately after each shard hits S3 so peak disk <= 1 shard.
-                        p.unlink(missing_ok=True)
+                    if defer_upload:
+                        pending_uploads.append((p, obj_key, "application/vnd.apache.parquet"))
+                    else:
+                        storage.put_file(p, obj_key, "application/vnd.apache.parquet")
+                        if stream_delete_shards:
+                            # Reclaim local EBS immediately after each shard hits S3 so peak disk <= 1 shard.
+                            p.unlink(missing_ok=True)
                 output_artifacts.append(
                     OutputArtifactFile(
                         object_key=obj_key,
@@ -2131,7 +2148,10 @@ def run_execute_job(
                 csv_sha = sha256_file_streaming(csv_path)
                 csv_key = sanitize_object_key(f"{out_prefix}/{csv_path.name}")
                 if local_output_dir is None:
-                    storage.put_file(csv_path, csv_key, "text/csv; charset=utf-8")
+                    if defer_upload:
+                        pending_uploads.append((csv_path, csv_key, "text/csv; charset=utf-8"))
+                    else:
+                        storage.put_file(csv_path, csv_key, "text/csv; charset=utf-8")
                 csv_artifact = CsvArtifactFile(
                     object_key=csv_key,
                     file_name=csv_path.name,
@@ -2248,6 +2268,26 @@ def run_execute_job(
         report = report.model_copy(
             update={"csv_file": csv_artifact, "column_diffs": column_diffs}
         )
+
+        # Post-DuckDB metadata-only Critic hook (runs AFTER DuckDB frees RAM, BEFORE ZIP/MANIFEST_SHA256).
+        if post_duckdb_critic_fn is not None:
+            critic_summary, needs_rerun, next_recipe = post_duckdb_critic_fn(report, fingerprint, plan)
+            if needs_rerun and next_recipe is not None:
+                return ExecuteResult(
+                    audit=report,
+                    report_object_key=sanitize_object_key(f"{art_prefix}/audit-report.json"),
+                    output_paths=[],
+                    csv_path=None,
+                    bundle_path=None,
+                    report_path=None,
+                    rerun_requested=True,
+                    next_recipe=next_recipe,
+                )
+            if critic_summary is not None:
+                report = report.model_copy(update={"critic_summary": critic_summary})
+
+        for up_path, up_key, up_ctype in pending_uploads:
+            storage.put_file(up_path, up_key, up_ctype)
 
         # Build complete cleaned folder ZIP bundle (Parquet + CSV + report + README + SHA-256 manifest).
         bundle_path: Path | None = None

@@ -5,10 +5,11 @@ ZERO raw LLM-generated SQL is ever accepted or executed.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from qengine.models import (
     WHITELISTED_CLEANING_OPS,
@@ -141,6 +142,157 @@ class CompiledPlan:
     final_columns: tuple[str, ...]
     steps: list[CompiledStep]
     skipped: list[SkippedRule]
+    applied_patches: tuple[str, ...] = ()
+    rejected_patches: tuple[str, ...] = ()
+
+
+_SIGNAL_COLUMN_HINTS: tuple[str, ...] = ("alert", "warning", "indicator", "flag", "log")
+_DISALLOWED_CRITIC_ADD_OPS: frozenset[str] = frozenset({"deduplicate_by_keys", "drop_column"})
+_RULE_ADAPTER: TypeAdapter[CleaningRule] = TypeAdapter(CleaningRule)
+
+
+def _is_signal_column(col: str) -> bool:
+    low = col.lower()
+    return any(h in low for h in _SIGNAL_COLUMN_HINTS)
+
+
+def _apply_precompile_critic_patches(
+    recipe: CleaningRecipe,
+    *,
+    initial_columns: Sequence[str],
+    disable_rule_ids: Sequence[str],
+    add_rules: Sequence[dict[str, Any]],
+    strict_privacy: bool,
+    column_null_rates: dict[str, float] | None,
+) -> tuple[CleaningRecipe, list[str], list[str]]:
+    """Apply whitelisted critic patches before compilation, recording applied & rejected patches."""
+    applied_patches: list[str] = []
+    rejected_patches: list[str] = []
+    null_rates = column_null_rates or {}
+    rules = list(recipe.rules)
+    known_columns = set(initial_columns) | {
+        getattr(r, "new_name", "") for r in rules if getattr(r, "op", None) == "rename_column"
+    }
+    by_id = {r.id: i for i, r in enumerate(rules)}
+
+    for raw_id in disable_rule_ids:
+        rid = str(raw_id or "").strip()
+        if not rid:
+            continue
+        idx = by_id.get(rid)
+        if idx is None:
+            rejected_patches.append(f"Unknown rule ID {rid!r}")
+            continue
+        rule = rules[idx]
+        if rule.op == "mask_pii":
+            rejected_patches.append(
+                f"Policy blocked disabling PII rule {rid!r} on {rule.column!r}"
+            )
+            continue
+        if strict_privacy and rule.op in {"drop_empty_rows", "drop_exact_duplicates"}:
+            rejected_patches.append(
+                f"Strict privacy blocked disabling structural rule {rid!r}"
+            )
+            continue
+        if not rule.enabled:
+            continue
+        rules[idx] = rule.model_copy(update={"enabled": False})
+        applied_patches.append(
+            f"Disabled {rule.op} ({rid}) on {getattr(rule, 'column', None) or 'dataset'}"
+        )
+
+    dropped_cols: set[str] = set()
+    rename_map: dict[str, str] = {}
+    for r in rules:
+        if not r.enabled:
+            continue
+        if r.op == "drop_column":
+            dropped_cols.add(r.column)
+            if r.column in rename_map:
+                dropped_cols.add(rename_map[r.column])
+        elif r.op == "rename_column":
+            rename_map[r.column] = r.new_name
+
+    existing_ids = {r.id for r in rules}
+    added_rules: list[CleaningRule] = []
+    for pos, raw_rule in enumerate(add_rules):
+        if not isinstance(raw_rule, dict):
+            rejected_patches.append(f"Malformed add_rule entry at index {pos}")
+            continue
+        if "sql" in raw_rule or "rawSql" in raw_rule or "raw_sql" in raw_rule:
+            rejected_patches.append("Policy blocked raw SQL field in critic add_rules")
+            continue
+        op = raw_rule.get("op")
+        if op not in WHITELISTED_CLEANING_OPS:
+            rejected_patches.append(f"Non-whitelisted op in critic add_rules: {op!r}")
+            continue
+        if op in _DISALLOWED_CRITIC_ADD_OPS:
+            rejected_patches.append(f"Policy blocked destructive critic op: {op!r}")
+            continue
+
+        col_name = str(raw_rule.get("column") or "")
+        if col_name and col_name not in known_columns:
+            rejected_patches.append(
+                f"Schema validation rejected unknown column {col_name!r} in add_rule"
+            )
+            continue
+        if col_name and col_name in dropped_cols:
+            rejected_patches.append(
+                f"Schema validation rejected add_rule on dropped column {col_name!r}"
+            )
+            continue
+        col_null = null_rates.get(col_name, 0.0)
+        if col_name and col_null >= 0.999:
+            rejected_patches.append(
+                f"Policy blocked restoring or modifying 100%-empty column {col_name!r}"
+            )
+            continue
+
+        if op == "impute_missing":
+            strategy = raw_rule.get("strategy")
+            fill_val = str(raw_rule.get("constantValue") or raw_rule.get("constant_value") or "").lower()
+            is_sig = _is_signal_column(col_name)
+            if col_null >= 0.5 and not (is_sig and strategy == "constant" and fill_val in {"none", "unknown", "false", "0"}):
+                rejected_patches.append(
+                    f"No-fabrication policy blocked imputation on high-null column {col_name!r} ({col_null:.0%} null)"
+                )
+                continue
+            if strict_privacy and not (strategy == "constant" and fill_val in {"none", "unknown", "false", "0"}):
+                rejected_patches.append(
+                    f"Strict privacy blocked statistical imputation ({strategy}) on {col_name!r}"
+                )
+                continue
+
+        candidate_dict = dict(raw_rule)
+        candidate_dict.pop("ruleId", None)
+        candidate_dict.pop("rule_id", None)
+        candidate_dict.pop("impact", None)
+        if not candidate_dict.get("id"):
+            candidate_dict["id"] = f"critic_{op}_{len(rules) + len(added_rules) + 1}"
+        base_rid = str(candidate_dict["id"])
+        if base_rid in existing_ids:
+            candidate_dict["id"] = f"{base_rid}_c{len(rules) + len(added_rules) + 1}"
+        candidate_dict.setdefault("enabled", True)
+        candidate_dict.setdefault("category", "hygiene")
+        candidate_dict.setdefault("severity", "medium")
+        candidate_dict.setdefault("rationale", "Post-cleaning Gemini critic refinement.")
+        try:
+            validated = _RULE_ADAPTER.validate_python(candidate_dict)
+        except ValidationError as exc:
+            rejected_patches.append(f"Schema validation rejected add_rule {op!r}: {exc.errors()[0].get('msg', 'invalid')}")
+            continue
+        existing_ids.add(validated.id)
+        added_rules.append(validated)
+        applied_patches.append(
+            f"Added {validated.op} on {getattr(validated, 'column', None) or 'dataset'}"
+        )
+
+    if added_rules:
+        late_ops = {"drop_exact_duplicates", "deduplicate_by_keys", "scale_numeric", "bin_numeric", "encode_onehot"}
+        insert_at = next((i for i, r in enumerate(rules) if r.op in late_ops), len(rules))
+        rules = rules[:insert_at] + added_rules + rules[insert_at:]
+
+    return recipe.model_copy(update={"rules": rules}), applied_patches, rejected_patches
 
 
 def _compile_cast_expr(quoted_col: str, target_type: AllowedCastType) -> tuple[str, str]:
@@ -224,6 +376,10 @@ def compile_recipe(
     initial_columns: list[str],
     *,
     pii_salt: str,
+    disable_rule_ids: Sequence[str] | None = None,
+    add_rules: Sequence[dict[str, Any]] | None = None,
+    strict_privacy: bool = False,
+    column_null_rates: dict[str, float] | None = None,
 ) -> CompiledPlan:
     """Validate a CleaningRecipe and compile all enabled rules into safe parameterized steps."""
     if isinstance(recipe_input, dict):
@@ -247,6 +403,18 @@ def compile_recipe(
         )
     except ValidationError as exc:
         raise UnsafeRecipeError(f"Recipe failed strict schema validation: {exc}") from exc
+
+    applied_patches: list[str] = []
+    rejected_patches: list[str] = []
+    if disable_rule_ids or add_rules:
+        recipe, applied_patches, rejected_patches = _apply_precompile_critic_patches(
+            recipe,
+            initial_columns=initial_columns,
+            disable_rule_ids=disable_rule_ids or (),
+            add_rules=add_rules or (),
+            strict_privacy=strict_privacy,
+            column_null_rates=column_null_rates,
+        )
 
     live_cols = list(initial_columns)
     steps: list[CompiledStep] = []
@@ -726,4 +894,6 @@ def compile_recipe(
         final_columns=tuple(live_cols),
         steps=steps,
         skipped=skipped,
+        applied_patches=tuple(applied_patches),
+        rejected_patches=tuple(rejected_patches),
     )

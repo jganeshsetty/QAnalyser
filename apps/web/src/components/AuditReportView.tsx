@@ -532,6 +532,79 @@ export function AuditReportView({
           </Card>
         )}
 
+        {/* Post-Cleaning Critic Review (metadata-only, zero raw rows) */}
+        {audit.criticSummary && (
+          <Card className="p-6 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="space-y-0.5">
+                <h3 className="text-base font-medium text-ink">
+                  Post-cleaning Critic audit
+                </h3>
+                <p className="text-xs text-ink-muted">
+                  Metadata-only verification ({audit.criticSummary.provider}
+                  {audit.criticSummary.model ? ` · ${audit.criticSummary.model}` : ""} ·{" "}
+                  {audit.criticSummary.iterations} pass(es) · 0 raw rows sent).
+                </p>
+              </div>
+              <Badge
+                variant={
+                  audit.criticSummary.status === "approved" ||
+                  audit.criticSummary.status === "revised"
+                    ? "success"
+                    : "neutral"
+                }
+              >
+                {audit.criticSummary.status.replace(/_/g, " ")}
+              </Badge>
+            </div>
+            {audit.criticSummary.notes && (
+              <p className="text-xs text-ink leading-relaxed">{audit.criticSummary.notes}</p>
+            )}
+            {(audit.criticSummary.appliedPatches.length > 0 ||
+              audit.criticSummary.rejectedPatches.length > 0 ||
+              audit.criticSummary.documentOnly.length > 0) && (
+              <div className="grid gap-2 text-xs text-ink-muted sm:grid-cols-2">
+                {audit.criticSummary.appliedPatches.length > 0 && (
+                  <div>
+                    <p className="font-mono text-[10px] uppercase text-ink mb-1">
+                      Applied adjustments
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {audit.criticSummary.appliedPatches.map((p, i) => (
+                        <li key={`cp-app-${i}`}>{p}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {audit.criticSummary.rejectedPatches.length > 0 && (
+                  <div>
+                    <p className="font-mono text-[10px] uppercase text-ink mb-1">
+                      Blocked by policy
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {audit.criticSummary.rejectedPatches.map((p, i) => (
+                        <li key={`cp-rej-${i}`}>{p}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                {audit.criticSummary.documentOnly.length > 0 && (
+                  <div className="sm:col-span-2">
+                    <p className="font-mono text-[10px] uppercase text-ink mb-1">
+                      Left untouched / documented
+                    </p>
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {audit.criticSummary.documentOnly.map((d, i) => (
+                        <li key={`cp-doc-${i}`}>{d}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+          </Card>
+        )}
+
         {/* Technical Verification, SHA-256 Checksums & Multi-Shard Links */}
         <Card className="overflow-hidden print-avoid-break">
           <Collapsible open={techOpen} onOpenChange={setTechOpen}>
@@ -731,6 +804,26 @@ export function AuditReportView({
               ))}
             </ul>
           </div>
+
+          {audit.criticSummary && (
+            <div className="border border-border p-3 text-[11px] space-y-1">
+              <p className="font-mono text-[9px] uppercase text-ink-muted">
+                Post-Cleaning Critic ({audit.criticSummary.provider}
+                {audit.criticSummary.model ? ` / ${audit.criticSummary.model}` : ""} |{" "}
+                {audit.criticSummary.status.replace(/_/g, " ")} | {audit.criticSummary.iterations} pass(es) | 0 raw rows sent)
+              </p>
+              {audit.criticSummary.notes && <p>{audit.criticSummary.notes}</p>}
+              {audit.criticSummary.appliedPatches.length > 0 && (
+                <p>Applied: {audit.criticSummary.appliedPatches.join("; ")}</p>
+              )}
+              {audit.criticSummary.rejectedPatches.length > 0 && (
+                <p>Blocked by policy: {audit.criticSummary.rejectedPatches.join("; ")}</p>
+              )}
+              {audit.criticSummary.documentOnly.length > 0 && (
+                <p>Documented (untouched): {audit.criticSummary.documentOnly.join("; ")}</p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Page 2: Quality Checks + Column Check */}

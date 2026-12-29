@@ -787,6 +787,7 @@ export function App() {
                             : jobDetail.recipe?.recipe.rules ?? null
                         }
                         audit={jobDetail.audit}
+                        llmProvider={health?.llmProvider ?? null}
                         isPolling={isPolling}
                         onCancelJob={() => {
                           void handleCancelActiveJob();

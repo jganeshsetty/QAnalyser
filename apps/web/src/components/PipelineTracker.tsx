@@ -56,6 +56,7 @@ export interface PipelineTrackerProps {
   fingerprint?: DatasetFingerprint | null;
   rules?: CleaningRule[] | null;
   audit?: ComplianceAuditReport | null;
+  llmProvider?: string | null;
   isPolling: boolean;
   onCancelJob: () => void;
   cancelling: boolean;
@@ -118,6 +119,7 @@ export function PipelineTracker({
   fingerprint = null,
   rules = null,
   audit = null,
+  llmProvider = null,
   isPolling,
   onCancelJob,
   cancelling,
@@ -161,6 +163,9 @@ export function PipelineTracker({
   );
 
   const totalTokens = job.llmPromptTokens + job.llmCompletionTokens;
+  const criticActive =
+    audit?.criticSummary?.provider === "gemini" ||
+    (llmProvider != null && llmProvider !== "none");
   const isTerminal = isTerminalStatus(job.status);
   const isCompleted = job.status === "completed";
 
@@ -239,11 +244,15 @@ export function PipelineTracker({
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
             <Tooltip
-              content={`Zero raw rows sent to AI · ${formatCount(totalTokens)} LLM tokens used.`}
+              content={
+                criticActive
+                  ? "Metadata-only AI Critic reviews schemas & quality gates · 0 raw dataset rows sent."
+                  : `Zero raw rows sent to AI · ${formatCount(totalTokens)} LLM tokens used.`
+              }
             >
               <span className="inline-flex items-center gap-1.5 border border-[var(--border-frame)] bg-surface-muted px-3 py-1.5 font-mono text-[10px] uppercase tracking-[0.08em] text-ink">
                 <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                Private · No AI
+                {criticActive ? "Metadata-only AI · 0 Raw Rows" : "Private · No AI"}
               </span>
             </Tooltip>
 

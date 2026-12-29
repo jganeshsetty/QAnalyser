@@ -255,6 +255,9 @@ class EngineSettings:
     engine_version: str = "0.2.0"
     max_object_expiry_hours: int = 12
     fingerprint_max_bytes: int = 24_000
+    llm_provider: str = "none"
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.8-flash"
     # Phase 3 opt-in AWS Batch Spot (r7gd.2xlarge ARM64) & CloudFront signed downloads.
     # All empty/disabled by default so t4g.micro runs locally until explicitly configured.
     batch_job_queue: str = ""
@@ -339,6 +342,9 @@ class EngineSettings:
                 24_000,
                 "LLM_MAX_FINGERPRINT_BYTES",
             ),
+            llm_provider=os.getenv("LLM_PROVIDER", "none").strip().lower() or "none",
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_model=os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash",
             batch_job_queue=os.getenv("BATCH_JOB_QUEUE", "").strip(),
             batch_job_definition=os.getenv("BATCH_JOB_DEFINITION", "").strip(),
             batch_dispatch_threshold_bytes=_parse_positive_int(

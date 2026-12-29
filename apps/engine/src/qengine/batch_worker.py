@@ -21,7 +21,7 @@ from qengine.batch import (
     write_batch_status_manifest,
 )
 from qengine.config import EngineSettings
-from qengine.executor import run_execute_job
+from qengine.critic import run_execute_with_critic
 from qengine.models import CleaningRecipe, DatasetFingerprint, InputManifestFile
 from qengine.planner_client import build_deterministic_recipe
 from qengine.profiler import run_pass1_profile
@@ -174,7 +174,7 @@ def run_batch_task(
             recipe = CleaningRecipe.model_validate_json(rec_bytes)
             planner_source = str(spec.get("plannerSource") or "deterministic_fallback")
 
-            res = run_execute_job(
+            res = run_execute_with_critic(
                 cfg,
                 storage,
                 job_id=job_id,

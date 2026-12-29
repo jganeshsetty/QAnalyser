@@ -13,6 +13,7 @@ from qengine.models import (
     AuditMetrics,
     CleaningRecipe,
     ComplianceAuditReport,
+    CriticSummary,
     ExecutionMetadata,
     InputManifestFile,
     LineageMetadata,
@@ -134,6 +135,7 @@ def build_audit_report(
     llm_model: str | None = None,
     llm_prompt_tokens: int = 0,
     llm_completion_tokens: int = 0,
+    critic_summary: CriticSummary | None = None,
     auto_delete_hours: int = 24,
 ) -> ComplianceAuditReport:
     """Assemble and strictly validate the ComplianceAuditReport with SHA-256 lineage chain."""
@@ -186,6 +188,7 @@ def build_audit_report(
         approved_rules=list(recipe.rules),
         output_files=output_files,
         compliance_summary=summary,
+        critic_summary=critic_summary,
         storage_policy=StoragePolicy(
             storage_class="Standard",
             auto_delete_hours=24,

@@ -1,10 +1,11 @@
 # QAnalysis — Privacy-First, Out-of-Core Data Profiling & Cleaning Platform
 
-QAnalysis processes messy single files, nested multi-file folders, and `.zip` archives into clean, analysis-ready datasets (Zstd Parquet + CSV + JSON/PDF Audit Report) with **zero raw rows sent to any LLM** (`0` LLMs involved) and a verifiable **SHA-256 cryptographic lineage chain**.
+QAnalysis processes messy single files, nested multi-file folders, and `.zip` archives into clean, analysis-ready datasets (Zstd Parquet + CSV + JSON/PDF Audit Report) with **zero raw rows sent to any LLM** (deterministic cleaning with an optional metadata-only Gemini Critic) and a verifiable **SHA-256 cryptographic lineage chain**.
 
 ## Key Capabilities & Privacy Guarantees
 - **Browser Pre-Upload Inspection:** Reads only the first `256 KB` locally to preview rows/columns, rename or exclude columns, and set analysis goals (`BI & Dashboards`, `ML Modeling`, `Strict Privacy`, `Quick Hygiene`) before upload.
 - **Deterministic Out-of-Core DuckDB Engine:** Streams cleaning in 4 passes (Profile → Whitelisted Plan → Execute → Verify & Export) with disk-spilling storage.
+- **Optional Metadata-Only Gemini Critic:** When `LLM_PROVIDER=gemini` is configured, inspects **only** aggregated metadata & audit stats (never raw dataset rows) after cleaning to catch semantic errors and re-run safely from raw input (`max 2` iterations). When unset (`none`), runs 100% deterministically with `0` AI calls.
 - **Salted SHA-256 PII Protection:** Automatically detects sensitive fields (`email`, `phone`, `ssn`, `credit_card`, `ip_address`, `date_of_birth`, `api_key`) and applies salted SHA-256 hashing by default.
 - **Plain-Language & Print/PDF Reports:** Generates a complete, non-duplicated cleaning summary with optional **Analyst Notes**, quality gates, column health, and SHA-256 manifests.
 - **12-Hour Active Purge / 24-Hour S3 Fallback:** Uploaded raw files and cleaned artifacts auto-expire from Amazon S3.
