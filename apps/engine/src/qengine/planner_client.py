@@ -62,6 +62,23 @@ _DEFAULT_MASK_BY_PII = {
 }
 
 _TITLE_CASE_HINTS = ("city", "county", "country", "state", "region", "name", "category", "item", "product", "location", "department")
+_SIGNAL_COLUMN_HINTS = ("alert", "warning", "indicator", "flag", "log")
+_STRICT_RECORD_ID_TOKENS = frozenset({"id", "uuid", "guid", "key", "pk", "sku", "order", "transaction", "txn", "invoice"})
+
+
+def _is_unnamed_index_header(name: str) -> bool:
+    low = name.strip().lower()
+    return low.startswith("unnamed:") or low.startswith("unnamed ") or low in {"_c0", "index"}
+
+
+def _is_signal_header(name: str) -> bool:
+    low = name.strip().lower()
+    return any(h in low for h in _SIGNAL_COLUMN_HINTS)
+
+
+def _is_strict_record_key_name(name: str) -> bool:
+    tokens = {t for t in name.strip().lower().replace("-", "_").split("_") if t}
+    return bool(tokens & _STRICT_RECORD_ID_TOKENS)
 
 
 def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecipe:
@@ -77,12 +94,20 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
     # ------------------------------------------------------------------
     # PHASE 2: Structural & Schema Preparation
     # ------------------------------------------------------------------
+    has_missing_col_drift = any(d.kind == "missing_column" for d in fingerprint.schema_drift)
     surviving_cols = []
     dropped_count = 0
     total_cols = len(fingerprint.columns)
 
     for col in fingerprint.columns:
-        if col.is_empty_or_junk and (total_cols - dropped_count) > 1:
+        is_all_null = fingerprint.unified_row_count > 0 and col.null_count >= fingerprint.unified_row_count
+        is_unnamed = _is_unnamed_index_header(col.name)
+        is_signal = _is_signal_header(col.name)
+        # Preserve cross-table columns when stacking mismatched-schema files (e.g. multi-table ZIPs)
+        # and sparse signal/alert columns unless 100% empty or an explicit unnamed index column.
+        protect_drift = has_missing_col_drift and not is_all_null and not is_unnamed
+        protect_signal = is_signal and not is_all_null and not is_unnamed
+        if col.is_empty_or_junk and (total_cols - dropped_count) > 1 and not protect_drift and not protect_signal:
             rules.append(
                 DropColumnRule(
                     id=next_id("dropcol"),
@@ -172,7 +197,12 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
             if score > date_order_score:
                 date_order_score = score
                 date_order_col = name
-        if col.is_key_candidate and col.null_rate <= 0.15:
+        if (
+            col.is_key_candidate
+            and col.null_rate <= 0.15
+            and col.cardinality_ratio >= 0.85
+            and _is_strict_record_key_name(name)
+        ):
             key_candidates.append(name)
 
         # 3a. Deep whitespace, NBSP, BOM, control-char & multi-space hygiene.
@@ -447,7 +477,6 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
         )
     )
 
-    has_missing_col_drift = any(d.kind == "missing_column" for d in fingerprint.schema_drift)
     if key_candidates and not has_missing_col_drift:
         pk = key_candidates[0]
         rules.append(

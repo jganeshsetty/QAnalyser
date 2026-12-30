@@ -185,7 +185,7 @@ export function PipelineTracker({
       : null;
 
   return (
-    <Card className="overflow-hidden">
+    <Card className="no-print overflow-hidden">
       <div className="p-6 sm:p-8 space-y-7">
         {/* Row 1: Calm, Spacious Job Header */}
         <div className="flex flex-wrap items-start justify-between gap-4">

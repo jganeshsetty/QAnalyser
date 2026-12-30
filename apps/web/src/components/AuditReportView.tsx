@@ -295,7 +295,7 @@ export function AuditReportView({
   return (
     <div className="space-y-6">
       {/* 1. Single Clean Primary Download Card (Above the Fold) */}
-      <Card className="overflow-hidden print-avoid-break">
+      <Card className="no-print overflow-hidden print-avoid-break">
         <div className="flex flex-col gap-5 p-6 sm:p-8 lg:flex-row lg:items-center lg:justify-between">
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
@@ -836,8 +836,8 @@ export function AuditReportView({
               <thead className="border-b border-border bg-surface-muted font-mono">
                 <tr>
                   <th className="px-2.5 py-1.5">Check</th>
-                  <th className="px-2 py-1.5">Result</th>
-                  <th className="px-2 py-1.5 text-right">After</th>
+                  <th className="px-2 py-1.5 whitespace-nowrap">Result</th>
+                  <th className="px-2 py-1.5 text-right whitespace-nowrap">After</th>
                   <th className="px-2.5 py-1.5">Details</th>
                 </tr>
               </thead>
@@ -845,7 +845,7 @@ export function AuditReportView({
                 {audit.qualityGates.map((g) => (
                   <tr key={`pr-g-${g.gateName}`}>
                     <td className="px-2.5 py-1.5 font-medium">{humanizeGateName(g.gateName)}</td>
-                    <td className="px-2 py-1.5 font-mono">{g.passed ? "PASS" : "FAIL"}</td>
+                    <td className="px-2 py-1.5 font-mono whitespace-nowrap">{g.passed ? "PASS" : "FAIL"}</td>
                     <td className="px-2 py-1.5 text-right font-mono">{g.afterValue}</td>
                     <td className="px-2.5 py-1.5 text-ink-muted">{cleanGateDetail(g.detail)}</td>
                   </tr>
@@ -907,16 +907,16 @@ export function AuditReportView({
                   <tr>
                     <th className="px-2.5 py-1.5">Action</th>
                     <th className="px-2 py-1.5">Column</th>
-                    <th className="px-2 py-1.5 text-right">Rows</th>
+                    <th className="px-2 py-1.5 text-right whitespace-nowrap">Rows</th>
                     <th className="px-2.5 py-1.5">Summary</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {impactfulRules.map((r) => (
                     <tr key={`pr-r-${r.ruleId}`}>
-                      <td className="px-2.5 py-1.5 font-mono">{r.op}</td>
+                      <td className="px-2.5 py-1.5 font-mono whitespace-nowrap">{r.op}</td>
                       <td className="px-2 py-1.5 font-mono">{r.column ?? "All"}</td>
-                      <td className="px-2 py-1.5 text-right font-mono">{formatCount(r.rowsAffected)}</td>
+                      <td className="px-2 py-1.5 text-right font-mono whitespace-nowrap">{formatCount(r.rowsAffected)}</td>
                       <td className="px-2.5 py-1.5 text-ink-muted">
                         {r.rationale.replace(/→/g, "->").replace(/≥/g, ">=").replace(/×/g, "x")}
                       </td>

@@ -17,10 +17,16 @@ from qengine.critic import (
     MAX_CRITIC_ITERATIONS,
     build_critic_payload,
     request_gemini_critic,
+    request_gemini_critic_detailed,
     run_execute_with_critic,
 )
 from qengine.lineage import compute_recipe_sha256, sha256_file_streaming
-from qengine.models import ComplianceAuditReport, DeduplicateByKeysRule, InputManifestFile
+from qengine.models import (
+    ComplianceAuditReport,
+    DatasetFingerprint,
+    DeduplicateByKeysRule,
+    InputManifestFile,
+)
 from qengine.planner_client import build_deterministic_recipe
 from qengine.profiler import run_pass1_profile
 from qengine.storage import DuckDBSession, LocalStorageBackend
@@ -386,3 +392,118 @@ def test_run_execute_with_critic_stops_early_on_noop_or_rejected_patch(tmp_path:
     assert res.audit.critic_summary.status == "max_iterations_reached"
     assert res.audit.critic_summary.iterations == 1
     assert len(res.audit.critic_summary.rejected_patches) >= 2
+
+
+def test_gemini_critic_404_model_fallback_and_key_redaction() -> None:
+    payload = {"datasetName": "events", "rawRowsIncluded": 0}
+    seen_urls: list[str] = []
+
+    def _mock_404_then_ok(_self, url: str, *, json: dict, headers: dict):
+        seen_urls.append(url)
+        del json, headers
+        if "gemini-3.5-flash-lite:generateContent" in url:
+            return httpx.Response(
+                404,
+                json={"error": {"message": "models/gemini-3.5-flash-lite is not found"}},
+            )
+        return httpx.Response(
+            200,
+            json={
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": '```json\n{"approved": true, "issues_found": [], "disable_rule_ids": [], "add_rules": [], "document_only": [], "notes": "Verified cleanly."}\n```'
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+
+    with patch.object(httpx.Client, "post", _mock_404_then_ok):
+        verdict, status, used_model, note = request_gemini_critic_detailed(
+            payload,
+            llm_provider="gemini",
+            api_key="super-secret-api-key-999",
+            model="gemini-3.5-flash-lite",
+        )
+    assert status == "ok"
+    assert verdict is not None and verdict.approved is True
+    assert used_model == "gemini-3.1-flash-lite"
+    assert note and "Fallback model gemini-3.1-flash-lite succeeded" in note
+    assert len(seen_urls) == 2
+
+    def _mock_403_with_key(_self, url: str, *, json: dict, headers: dict):
+        del url, json, headers
+        return httpx.Response(
+            403,
+            json={"error": {"message": "API key super-secret-api-key-999 not valid"}},
+        )
+
+    with patch.object(httpx.Client, "post", _mock_403_with_key):
+        verdict_err, err_status, _m, err_note = request_gemini_critic_detailed(
+            payload,
+            llm_provider="gemini",
+            api_key="super-secret-api-key-999",
+            model="gemini-3.1-flash-lite",
+        )
+    assert verdict_err is None
+    assert err_status == "skipped_error"
+    assert err_note is not None
+    assert "HTTP 403" in err_note
+    assert "super-secret-api-key-999" not in err_note
+
+
+def test_deterministic_planner_protects_multitable_zip_signal_cols_and_event_user_keys(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, llm_provider="none", api_key="")
+    storage = LocalStorageBackend(Path(settings.local_storage_dir))
+
+    orders_csv = tmp_path / "orders.csv"
+    orders_rows = ["order_status,order_note"] + [
+        f"{'delivered' if i % 2 == 0 else 'shipped'},ok" for i in range(4)
+    ]
+    orders_csv.write_text("\n".join(orders_rows) + "\n", encoding="utf-8")
+
+    events_csv = tmp_path / "events.csv"
+    # 100 event rows so `order_status` (4% non-null across union) and `IDS/IPS Alerts` (4% non-null) are >95% missing.
+    # Also include `user_information` at ~75% distinct (is_key_candidate=True in profiler) and 100% empty `Unnamed: 0`.
+    event_rows = ["user_information,IDS/IPS Alerts,Unnamed: 0"]
+    for i in range(100):
+        alert = "Alert" if i < 4 else ""
+        user_val = f"user_{i % 75}"
+        event_rows.append(f"{user_val},{alert},")
+    events_csv.write_text("\n".join(event_rows) + "\n", encoding="utf-8")
+
+    storage.put_file(orders_csv, "raw/drift/orders.csv", "text/csv")
+    storage.put_file(events_csv, "raw/drift/events.csv", "text/csv")
+    manifest = [
+        InputManifestFile(
+            file_id="f_ord",
+            relative_path="orders.csv",
+            file_format="csv",
+            size_bytes=orders_csv.stat().st_size,
+            object_key="raw/drift/orders.csv",
+            client_sha256=sha256_file_streaming(orders_csv),
+        ),
+        InputManifestFile(
+            file_id="f_evt",
+            relative_path="events.csv",
+            file_format="csv",
+            size_bytes=events_csv.stat().st_size,
+            object_key="raw/drift/events.csv",
+            client_sha256=sha256_file_streaming(events_csv),
+        ),
+    ]
+
+    with DuckDBSession(settings, storage, job_id="drift_prof") as session:
+        fp = run_pass1_profile(session.conn, storage, job_id="job_drift_1", files=manifest)
+
+    recipe = build_deterministic_recipe(fp)
+    dropped = {r.column for r in recipe.rules if r.op == "drop_column" and r.enabled}
+    assert "Unnamed: 0" in dropped
+    assert "order_status" not in dropped
+    assert "IDS/IPS Alerts" not in dropped
+    assert not any(r.op == "deduplicate_by_keys" and r.enabled for r in recipe.rules)

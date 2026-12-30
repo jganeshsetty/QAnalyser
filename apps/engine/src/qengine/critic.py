@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import secrets
+import time
 from pathlib import Path
 from typing import Any, Literal
 
@@ -35,6 +37,13 @@ logger = logging.getLogger("qengine.critic")
 
 MAX_CRITIC_ITERATIONS = 2
 _GEMINI_ENDPOINT_TMPL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+_DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
+_GEMINI_FALLBACK_MODELS: tuple[str, ...] = (
+    "gemini-3.1-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.5-flash",
+)
 
 _FORBIDDEN_KEY_LOWER: frozenset[str] = frozenset(k.lower() for k in FORBIDDEN_LLM_PAYLOAD_KEYS)
 
@@ -177,8 +186,9 @@ def _build_critic_prompt(payload: dict[str, Any], *, audit_only: bool) -> str:
         "Check for:\n"
         "1. Event/Log data loss: Did `deduplicate_by_keys` collapse non-unique rows on an attack/log/transaction table? "
         "If so, add its ruleId to `disable_rule_ids` (keep exact duplicates dropped via `drop_exact_duplicates`).\n"
-        "2. Sparse signal/indicator columns: Were sparse columns named alert/warning/indicator/flag/log dropped by `drop_column` "
-        "even though NULL means 'no event'? If not 100% null, disable that `drop_column` ruleId.\n"
+        "2. Sparse signal/indicator columns & multi-table ZIP drift: Were sparse columns named alert/warning/indicator/flag/log "
+        "or cross-table columns from a multi-file upload mistakenly dropped by `drop_column` even though they contain real non-null values "
+        "(nullRate < 0.999)? If so, disable those `drop_column` ruleIds.\n"
         "3. No-fabrication rule: NEVER invent values for genuinely unrecoverable columns (e.g. proxy_information missing 50%+); "
         "put them in `document_only` instead.\n"
         "4. Strict privacy: NEVER suggest disabling `mask_pii` rules.\n\n"
@@ -189,26 +199,60 @@ def _build_critic_prompt(payload: dict[str, Any], *, audit_only: bool) -> str:
     )
 
 
-def request_gemini_critic(
+def _strip_json_code_fence(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    return cleaned.strip()
+
+
+def _sanitize_error_detail(raw: str, api_key: str) -> str:
+    cleaned = " ".join((raw or "").split())
+    if api_key.strip():
+        cleaned = cleaned.replace(api_key.strip(), "[REDACTED]")
+    return cleaned[:160]
+
+
+def _extract_http_error_message(resp: httpx.Response, api_key: str) -> str:
+    try:
+        err_json = resp.json()
+        msg = err_json.get("error", {}).get("message") or str(err_json)
+    except Exception:
+        msg = resp.text or f"HTTP {resp.status_code}"
+    return _sanitize_error_detail(str(msg), api_key)
+
+
+def request_gemini_critic_detailed(
     payload: dict[str, Any],
     *,
     llm_provider: str,
     api_key: str,
-    model: str = "gemini-3.8-flash",
+    model: str = _DEFAULT_GEMINI_MODEL,
     timeout_sec: float = 20.0,
     audit_only: bool = False,
-) -> tuple[CriticVerdict | None, Literal["ok", "skipped_no_key", "skipped_rate_limited", "skipped_error"]]:
-    """Call Gemini REST API with strictly metadata-only payload and return parsed verdict."""
+) -> tuple[
+    CriticVerdict | None,
+    Literal["ok", "skipped_no_key", "skipped_rate_limited", "skipped_error"],
+    str | None,
+    str | None,
+]:
+    """Call Gemini REST API with ordered model fallback & safe diagnostics; returns (verdict, status, used_model, note)."""
     if llm_provider.strip().lower() != "gemini" or not api_key.strip():
-        return None, "skipped_no_key"
+        return None, "skipped_no_key", None, None
 
     _assert_no_forbidden_keys(payload)
-    url = _GEMINI_ENDPOINT_TMPL.format(model=model.strip() or "gemini-3.8-flash")
+    requested_model = model.strip() or _DEFAULT_GEMINI_MODEL
+    candidate_models = [requested_model]
+    for fallback_model in _GEMINI_FALLBACK_MODELS:
+        if fallback_model not in candidate_models:
+            candidate_models.append(fallback_model)
+
     body = {
         "contents": [{"parts": [{"text": _build_critic_prompt(payload, audit_only=audit_only)}]}],
         "generationConfig": {
             "responseMimeType": "application/json",
-            "maxOutputTokens": 1024,
+            "maxOutputTokens": 4096,
         },
     }
     headers = {
@@ -216,31 +260,92 @@ def request_gemini_critic(
         "x-goog-api-key": api_key.strip(),
     }
 
+    last_note: str | None = None
     try:
         with httpx.Client(timeout=timeout_sec) as client:
-            resp = client.post(url, json=body, headers=headers)
-        if resp.status_code == 429:
-            logger.warning("Gemini critic rate limited (HTTP 429); falling back gracefully.")
-            return None, "skipped_rate_limited"
-        if resp.status_code >= 400:
-            resp.raise_for_status()
-        data = resp.json()
-        text = (
-            data.get("candidates", [{}])[0]
-            .get("content", {})
-            .get("parts", [{}])[0]
-            .get("text", "")
-        )
-        verdict = CriticVerdict.model_validate_json(text)
-        if audit_only:
-            verdict = verdict.model_copy(update={"disable_rule_ids": [], "add_rules": []})
-        return verdict, "ok"
+            for candidate_model in candidate_models:
+                url = _GEMINI_ENDPOINT_TMPL.format(model=candidate_model)
+                resp = client.post(url, json=body, headers=headers)
+                if resp.status_code in (502, 503, 504):
+                    time.sleep(0.8)
+                    resp = client.post(url, json=body, headers=headers)
+                if resp.status_code == 429:
+                    logger.warning("Gemini critic rate limited (HTTP 429) on %s; falling back.", candidate_model)
+                    return None, "skipped_rate_limited", candidate_model, (
+                        f"Gemini critic rate limited (HTTP 429 on {candidate_model}); deterministic result preserved."
+                    )
+                if resp.status_code in (400, 404):
+                    detail = _extract_http_error_message(resp, api_key)
+                    is_model_lookup_err = resp.status_code == 404 or any(
+                        tok in detail.lower() for tok in ("not found", "not supported", "unknown model")
+                    )
+                    last_note = f"Gemini critic HTTP {resp.status_code} ({candidate_model}): {detail}"
+                    if is_model_lookup_err and candidate_model != candidate_models[-1]:
+                        logger.warning(
+                            "Gemini model %s unavailable (HTTP %d); trying fallback model.",
+                            candidate_model,
+                            resp.status_code,
+                        )
+                        continue
+                    logger.warning("%s", last_note)
+                    return None, "skipped_error", candidate_model, f"{last_note}; deterministic result preserved."
+                if resp.status_code >= 400:
+                    detail = _extract_http_error_message(resp, api_key)
+                    last_note = f"Gemini critic HTTP {resp.status_code} ({candidate_model}): {detail}"
+                    logger.warning("%s", last_note)
+                    return None, "skipped_error", candidate_model, f"{last_note}; deterministic result preserved."
+
+                data = resp.json()
+                text = (
+                    data.get("candidates", [{}])[0]
+                    .get("content", {})
+                    .get("parts", [{}])[0]
+                    .get("text", "")
+                )
+                verdict = CriticVerdict.model_validate_json(_strip_json_code_fence(text))
+                if audit_only:
+                    verdict = verdict.model_copy(update={"disable_rule_ids": [], "add_rules": []})
+                fallback_note = (
+                    f"Fallback model {candidate_model} succeeded after {requested_model} failed."
+                    if candidate_model != requested_model
+                    else None
+                )
+                return verdict, "ok", candidate_model, fallback_note
     except httpx.TimeoutException:
         logger.warning("Gemini critic request timed out; falling back cleanly.")
-        return None, "skipped_rate_limited"
+        return None, "skipped_rate_limited", requested_model, (
+            f"Gemini critic timed out ({requested_model}); deterministic result preserved."
+        )
     except Exception as exc:
         logger.warning("Gemini critic failed (%s); falling back cleanly.", type(exc).__name__)
-        return None, "skipped_error"
+        return None, "skipped_error", requested_model, (
+            f"Gemini critic failed ({type(exc).__name__} on {requested_model}); deterministic result preserved."
+        )
+
+    return None, "skipped_error", requested_model, last_note or (
+        "Gemini critic unavailable; deterministic cleaning result preserved."
+    )
+
+
+def request_gemini_critic(
+    payload: dict[str, Any],
+    *,
+    llm_provider: str,
+    api_key: str,
+    model: str = _DEFAULT_GEMINI_MODEL,
+    timeout_sec: float = 20.0,
+    audit_only: bool = False,
+) -> tuple[CriticVerdict | None, Literal["ok", "skipped_no_key", "skipped_rate_limited", "skipped_error"]]:
+    """Call Gemini REST API with strictly metadata-only payload and return parsed verdict."""
+    verdict, status, _used_model, _note = request_gemini_critic_detailed(
+        payload,
+        llm_provider=llm_provider,
+        api_key=api_key,
+        model=model,
+        timeout_sec=timeout_sec,
+        audit_only=audit_only,
+    )
+    return verdict, status
 
 
 def skipped_critic_summary(
@@ -340,21 +445,23 @@ def run_execute_with_critic(
         payload = build_critic_payload(
             fp, draft_report, max_bytes=settings.fingerprint_max_bytes
         )
-        verdict, api_status = request_gemini_critic(
+        verdict, api_status, used_model, detail_note = request_gemini_critic_detailed(
             payload,
             llm_provider=settings.llm_provider,
             api_key=settings.gemini_api_key,
             model=settings.gemini_model,
             audit_only=False,
         )
+        active_model = used_model or settings.gemini_model
         if api_status != "ok" or verdict is None:
             iters = 0 if api_status == "skipped_no_key" else 1
             return (
                 skipped_critic_summary(
                     llm_provider=settings.llm_provider,
-                    model=settings.gemini_model,
+                    model=active_model,
                     status=api_status if api_status != "ok" else "skipped_error",
                     iterations=iters,
+                    notes=detail_note,
                 ),
                 False,
                 None,
@@ -362,20 +469,20 @@ def run_execute_with_critic(
 
         has_patches = bool(verdict.disable_rule_ids or verdict.add_rules)
         if verdict.approved and not has_patches:
+            note_text = verdict.notes or "Post-cleaning Gemini Critic verified the output with no revisions needed."
+            if detail_note:
+                note_text = f"{note_text} ({detail_note})"
             return (
                 CriticSummary(
                     status="approved",
                     provider="gemini",
-                    model=settings.gemini_model,
+                    model=active_model,
                     iterations=1,
                     issues_found=verdict.issues_found[:30],
                     applied_patches=[],
                     rejected_patches=[],
                     document_only=verdict.document_only[:30],
-                    notes=(
-                        verdict.notes
-                        or "Post-cleaning Gemini Critic verified the output with no revisions needed."
-                    )[:1000],
+                    notes=note_text[:1000],
                     raw_rows_sent_to_llm=0,
                 ),
                 False,
@@ -409,7 +516,7 @@ def run_execute_with_critic(
                 CriticSummary(
                     status=status_final,
                     provider="gemini",
-                    model=settings.gemini_model,
+                    model=active_model,
                     iterations=1,
                     issues_found=verdict.issues_found[:30],
                     applied_patches=[],
@@ -431,6 +538,7 @@ def run_execute_with_critic(
         prior_state["rejected"] = rejected_patches
         prior_state["document_only"] = list(verdict.document_only)
         prior_state["notes"] = verdict.notes
+        prior_state["model"] = active_model
         return None, True, next_recipe
 
     res1 = run_execute_job(
@@ -471,13 +579,14 @@ def run_execute_with_critic(
         payload = build_critic_payload(
             fp, draft_report, max_bytes=settings.fingerprint_max_bytes
         )
-        verdict2, api_status2 = request_gemini_critic(
+        verdict2, api_status2, used_model2, _detail2 = request_gemini_critic_detailed(
             payload,
             llm_provider=settings.llm_provider,
             api_key=settings.gemini_api_key,
-            model=settings.gemini_model,
+            model=prior_state.get("model") or settings.gemini_model,
             audit_only=True,
         )
+        active_model2 = used_model2 or prior_state.get("model") or settings.gemini_model
         if api_status2 == "ok" and verdict2 is not None:
             final_status: Literal["revised", "max_iterations_reached"] = (
                 "revised" if verdict2.approved else "max_iterations_reached"
@@ -496,7 +605,7 @@ def run_execute_with_critic(
             CriticSummary(
                 status=final_status,
                 provider="gemini",
-                model=settings.gemini_model,
+                model=active_model2,
                 iterations=MAX_CRITIC_ITERATIONS,
                 issues_found=issues[:30],
                 applied_patches=prior_state["applied"][:30],

@@ -265,24 +265,37 @@ export function humanizeGateName(gateName: string): string {
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : gateName;
 }
 
+function _formatNullPairs(inner: string): string {
+  return inner
+    .replace(/'/g, "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((pair) => {
+      const [k, v] = pair.split("=");
+      return k && v && Number.isFinite(Number(v))
+        ? `${k.trim()} (${Number(v).toLocaleString("en-US")})`
+        : pair;
+    })
+    .join(", ");
+}
+
 export function cleanGateDetail(raw: string): string {
-  // Replace raw Python-style list dumps like other=['amount=7402', 'asin=1'] with readable counts.
+  // Replace raw Python-style list dumps like (dates=[...]; other=[...]) with readable counts.
   return raw
-    .replace(/\(dates=none;\s*other=\[([^\]]+)\]\)/gi, (_m, inner: string) => {
-      const items = inner
-        .replace(/'/g, "")
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((pair) => {
-          const [k, v] = pair.split("=");
-          return k && v ? `${k.trim()} (${Number(v).toLocaleString("en-US")})` : pair;
-        });
-      return `- ${items.join(", ")}`;
-    })
-    .replace(/\(dates=\[([^\]]+)\];\s*other=none\)/gi, (_m, inner: string) => {
-      return `- blank dates in ${inner.replace(/'/g, "")}`;
-    })
+    .replace(
+      /\(dates=(none|\[[^\]]*\]);\s*other=(none|\[[^\]]*\])\)/gi,
+      (_m, dPart: string, oPart: string) => {
+        const parts: string[] = [];
+        if (dPart.toLowerCase() !== "none") {
+          parts.push(`dates: ${_formatNullPairs(dPart.slice(1, -1))}`);
+        }
+        if (oPart.toLowerCase() !== "none") {
+          parts.push(`other: ${_formatNullPairs(oPart.slice(1, -1))}`);
+        }
+        return parts.length > 0 ? `- ${parts.join("; ")}` : "";
+      },
+    )
     .replace(/ZSTD=True/g, "Zstd compressed")
     .replace(/→/g, "->")
     .replace(/≥/g, ">=")
