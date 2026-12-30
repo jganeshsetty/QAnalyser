@@ -281,7 +281,7 @@ export function buildManifestSelection(
       skipped.push({
         rawPath: safePath,
         reason: "unsupported_format",
-        detail: "Supported formats: .csv, .tsv, .parquet, .jsonl, .ndjson, .json",
+        detail: "Priority formats: .csv, .zip (recommended) · Also supports .xlsx, .tsv, .parquet, .jsonl, .ndjson, .json, .gz",
       });
       continue;
     }

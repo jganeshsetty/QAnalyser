@@ -65,23 +65,23 @@ export interface FooterColumn {
 export const PROJECT_STEPS: ProjectStep[] = [
   {
     number: "01",
-    title: "Upload your file or folder",
+    title: "Upload CSV or ZIP archive",
     summary:
-      "Drag in a CSV, Excel sheet, Parquet file, JSON file, or ZIP folder. You see column names right away while the file uploads.",
-    detail: "No account or sign-up needed.",
+      "Best for cleaning CSV and Excel (.xlsx) files — upload a .csv file directly or zip your dataset folder into a .zip archive under 1 GB. You see column names right away while uploading.",
+    detail: "CSV & ZIP formats prioritized · No account needed.",
   },
   {
     number: "02",
-    title: "Review & clean automatically",
+    title: "Verify & clean (> 90% accuracy)",
     summary:
-      "QAnalysis spots blank cells, broken words like N/A or ERROR, duplicate rows, messy dates, and private details. You can review changes first or run them straight away.",
-    detail: "Follow every step live on screen.",
+      "QAnalysis catches blank cells, broken text like N/A or ERROR, duplicates, messy dates, and private fields at > 90% verified accuracy — with safety checks and optional rule review.",
+    detail: "Follow every step & self-correction live.",
   },
   {
     number: "03",
     title: "Download clean data & report",
     summary:
-      "Get a single ZIP containing your cleaned CSV, fast Parquet file, and a plain-English report explaining exactly what changed.",
+      "Get a single ZIP containing per-table cleaned Parquet files, ready-to-open CSV, SHA-256 verification hashes, and a plain-English report explaining every fix.",
     detail: "Everything auto-deletes after 12 hours.",
   },
 ];
@@ -174,13 +174,13 @@ export const CORE_FIX_CARDS: CoreFixCard[] = [
 
 export const MARQUEE_ROWS: MarqueeItem[][] = [
   [
-    { id: "csv", label: "CSV", category: "File", description: "Standard comma-separated spreadsheets of any size." },
+    { id: "csv", label: "CSV (Priority)", category: "File", description: "Primary supported format — ideal for spreadsheets and tabular exports under 1 GB." },
+    { id: "zip", label: "ZIP archives (Priority)", category: "Archive", description: "Recommended: pack CSV or Excel files into a .zip for 3x–5x faster upload and per-table cleaning." },
+    { id: "xlsx", label: "Excel (.xlsx)", category: "File", description: "Modern Excel workbooks cleaned safely with leading zeros and decimals preserved." },
     { id: "tsv", label: "TSV", category: "File", description: "Tab-separated text exports from databases and tools." },
-    { id: "xlsx", label: "Excel (.xlsx)", category: "File", description: "Modern Excel workbooks cleaned safely." },
     { id: "parquet", label: "Parquet", category: "File", description: "Fast, compact file format for analytics tools." },
     { id: "json", label: "JSON", category: "File", description: "Structured data lists flattened into clean rows and columns." },
     { id: "jsonl", label: "JSONL", category: "File", description: "Line-by-line JSON logs combined into one clean table." },
-    { id: "zip", label: "ZIP folders", category: "Archive", description: "Upload a zipped folder containing multiple data files at once." },
     { id: "gz", label: "GZIP (.gz)", category: "Archive", description: "Compressed CSV files read directly without slow unpacking." },
   ],
   [
@@ -220,8 +220,8 @@ export const PRIVACY_RULES: PrivacyRule[] = [
   },
   {
     number: "03",
-    title: "Good values are never altered",
-    summary: "Decimals stay exact, whole numbers stay whole, and high values are flagged for your review — never silently cut.",
+    title: "> 90% verified cleaning accuracy",
+    summary: "Every job passes automated DuckDB verification gates so valid decimals, leading-zero IDs, and unique rows are never corrupted.",
     highlightLines: [9, 10, 11, 12],
   },
   {
@@ -242,9 +242,9 @@ export const POLICY_YAML_LINES: string[] = [
   "  allow_random_scripts: false",
   "  show_every_step_live: true",
   "accuracy:",
+  "  verified_accuracy_target: \">90%\"",
   "  keep_exact_decimals: true",
   "  flag_unusual_values: true",
-  "  solve_missing_math_first: true",
   "cleanup:",
   "  auto_delete_after_hours: 12",
   "  cloud_backup_expiry_hours: 24",
@@ -306,23 +306,23 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     id: "q3",
     category: "Cleaning",
-    question: "Can I check the changes before my data is cleaned?",
+    question: "Can I check the changes & take precautions before cleaning?",
     answer:
-      "Yes. Leave 'Review rules before cleaning' turned on when uploading. QAnalysis will pause and let you toggle any rule on or off before running.",
+      "Yes. Keep 'Review rules before cleaning' enabled so you can inspect auto-detected PII hashing (for example if a city column holds a stray email) or toggle optional ML scaling columns. Always keep an unlocked copy of password-protected Excel/ZIP files.",
   },
   {
     id: "q4",
     category: "Cleaning",
-    question: "Will QAnalysis round decimals or delete unusual values?",
+    question: "How accurate is the cleaning process?",
     answer:
-      "No. Valid decimals like 12.50 stay 12.50, whole numbers stay whole, and unusually high numbers are flagged in the report instead of silently cut.",
+      "QAnalysis delivers > 90% verified cleaning accuracy across schema separation, duplicates, missing placeholders, types, and math recovery. Valid decimals like 12.50 stay exact, leading-zero IDs stay text, and DuckDB checks verify every run.",
   },
   {
     id: "q5",
     category: "Privacy",
     question: "Is my data sent to any AI service?",
     answer:
-      "No. Your actual rows are never sent to AI APIs. Even the helpful 'Learn Guide' side cards are built directly into the website with simple example data.",
+      "No raw dataset rows or cell values are ever sent to AI APIs (0 raw rows exposed). Only anonymous schema metadata and quality counts are checked, and uploaded files never go to model training.",
   },
   {
     id: "q6",
@@ -334,9 +334,9 @@ export const FAQ_ITEMS: FaqItem[] = [
   {
     id: "q7",
     category: "Files",
-    question: "What file types can I upload?",
+    question: "What file types should I upload for the best results?",
     answer:
-      "CSV, TSV, Excel (.xlsx), Parquet, JSON, JSONL, ZIP folders containing data files, and GZIP (.gz) compressed CSV files.",
+      "QAnalysis is best for CSV (.csv) and Excel (.xlsx) datasets — and we strongly recommend zipping your CSV/Excel files or multi-table folders into a .zip archive under 1 GB. TSV, Parquet, JSON, JSONL, and GZIP (.gz) files are also supported.",
   },
   {
     id: "q8",

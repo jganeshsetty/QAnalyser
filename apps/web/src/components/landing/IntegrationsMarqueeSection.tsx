@@ -27,7 +27,7 @@ export function IntegrationsMarqueeSection({
               Works with the files you already use
             </h2>
             <p className="text-sm sm:text-base text-ink-muted">
-              Click any item below for a one-line explanation.
+              Click any item below — CSV and ZIP archives are prioritized for the fastest, highest-accuracy cleaning.
             </p>
           </div>
           <span className="glass-surface px-3 py-1.5 font-mono text-[11px] text-ink">

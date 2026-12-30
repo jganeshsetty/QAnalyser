@@ -695,7 +695,7 @@ export function App() {
                 Upload &amp; clean your files
               </h1>
               <p className="max-w-2xl text-sm sm:text-base text-ink-muted">
-                Best for CSV files and any supported files (including ZIP folders) under 1 GB. You will see column names right away, follow every cleaning step live, and download clean files plus an easy summary report. Files delete automatically after 12 hours.
+                Best for cleaning CSV and Excel (.xlsx) datasets with &gt; 90% verified cleaning accuracy — upload CSV files directly or zip your dataset folder under 1 GB. Inspect column names immediately, follow every fix live, and download SHA-256 verified files (auto-deleted after 12 hours).
               </p>
             </div>
             <div

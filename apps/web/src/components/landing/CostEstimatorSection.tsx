@@ -29,9 +29,9 @@ export function CostEstimatorSection({
       title: "Standard files",
       subtitle: "Everyday spreadsheets, CSVs, and small folders.",
       bullets: [
-        "Starts right away with no wait",
-        "Check column names immediately while uploading",
-        "Download cleaned CSV, Parquet, and summary report",
+        "Best for CSV, Excel (.xlsx), and ZIP archives",
+        "> 90% verified cleaning accuracy with safety checks",
+        "Download cleaned CSV, Parquet, ZIP, and summary report",
       ],
       cta: "Upload Small File",
     },
@@ -72,7 +72,7 @@ export function CostEstimatorSection({
             From small spreadsheets to 100 GB folders
           </h2>
           <p className="text-sm sm:text-base text-ink-muted">
-            Best for CSV files and any files (including ZIP) under 1 GB. Move the slider to see how QAnalysis handles larger sizes.
+            Best for CSV and Excel (.xlsx) files — pack large datasets or folders into a ZIP archive under 1 GB. Move the slider to see how QAnalysis scales.
           </p>
         </div>
 

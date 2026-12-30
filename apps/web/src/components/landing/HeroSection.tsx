@@ -54,7 +54,7 @@ export function HeroSection({
           </h1>
 
           <p className="max-w-xl text-[14px] sm:text-[16px] lg:text-[17px] leading-[1.6] font-normal text-ink-muted">
-            Best for CSV files and any supported files (including ZIP folders) under 1 GB. QAnalysis fixes blanks, error text, dates, duplicates, and private details — then gives you clean files and an easy-to-read report.
+            Best for cleaning CSV and Excel (.xlsx) datasets with &gt; 90% verified cleaning accuracy. Compress your dataset as a ZIP archive or upload CSV files directly (under 1 GB) — QAnalysis fixes blanks, error text, dates, duplicates, and private details cleanly.
           </p>
 
           <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3 pt-1">

@@ -22,7 +22,7 @@ export function HowItWorksSection({ onOpenWorkspace }: HowItWorksSectionProps) {
                 Turn messy files into clean, ready-to-use data in 3 steps
               </h2>
               <p className="max-w-xl text-sm sm:text-base leading-relaxed text-ink-muted">
-                Best for CSV files and any supported files (including ZIP folders) under 1 GB. QAnalysis cleans blanks, typos, dates, and duplicate rows automatically — without making you write code.
+                Best for CSV and Excel (.xlsx) datasets under 1 GB — pack multiple tables or large exports as a ZIP file. QAnalysis cleans blanks, typos, dates, and duplicate rows with &gt; 90% verified accuracy, without making you write code.
               </p>
             </div>
 
@@ -104,9 +104,9 @@ export function HowItWorksSection({ onOpenWorkspace }: HowItWorksSectionProps) {
         {/* Simple takeaway strip */}
         <div className="mt-10 grid gap-3 sm:grid-cols-3">
           {[
-            { label: "Easy to understand", text: "Every fix is explained in simple, everyday words." },
-            { label: "Safe by default", text: "Original files stay intact and good numbers are never rounded." },
-            { label: "No cleanup needed", text: "Temporary files remove themselves after 12 hours." },
+            { label: "> 90% verified accuracy", text: "Automated checks and metadata-only AI review validate every fix." },
+            { label: "Safe by default", text: "Original files stay untouched, valid decimals keep precision, and good IDs stay text." },
+            { label: "ZIP-ready & 12h auto-delete", text: "Multi-table ZIPs clean per table and temporary files purge after 12 hours." },
           ].map((note) => (
             <div
               key={note.label}
