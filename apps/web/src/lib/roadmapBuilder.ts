@@ -1,4 +1,5 @@
 import type {
+  AdvisorSuggestion,
   AppliedRuleAudit,
   CleaningRule,
   ColumnDiffSummary,
@@ -7,6 +8,7 @@ import type {
   JobEvent,
   JobStatus,
   JobSummary,
+  PipelineStageId,
 } from "@qanalysis/contracts";
 import { formatBytes, formatCount } from "./format";
 import { mapOpToLearnTopicId } from "./learningCatalog";
@@ -38,9 +40,75 @@ export interface RoadmapNode {
   title: string;
   shortSubtitle: string;
   state: RoadmapNodeState;
+  revised?: boolean;
   headlineMetric: string | null;
   learnTopicId: string;
   receipts: RoadmapReceipt[];
+}
+
+export function pipelineStageToRoadmapNode(stage: PipelineStageId): RoadmapNodeId {
+  switch (stage) {
+    case "headers_drop":
+      return "structure";
+    case "nulls_text":
+      return "hygiene";
+    case "types_dates":
+      return "types";
+    case "math_outliers":
+      return "math_recovery";
+    case "dedup_privacy":
+    case "ml_prep":
+    default:
+      return "verify_ready";
+  }
+}
+
+export interface AdvisorEventInfo {
+  status: "applied" | "skipped_no_key" | "skipped_timeout_fallback" | "skipped_error" | null;
+  note: string | null;
+  model: string | null;
+  suggestions: AdvisorSuggestion[];
+}
+
+export function extractAdvisorInfo(events: JobEvent[]): AdvisorEventInfo {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev || ev.stage !== "advisor") continue;
+    const metrics = ev.metrics ?? {};
+    const statusRaw = String(metrics.advisorStatus ?? "");
+    const status =
+      statusRaw === "applied" ||
+      statusRaw === "skipped_no_key" ||
+      statusRaw === "skipped_timeout_fallback" ||
+      statusRaw === "skipped_error"
+        ? statusRaw
+        : null;
+    const note =
+      typeof metrics.advisorNote === "string" && metrics.advisorNote
+        ? metrics.advisorNote
+        : ev.message;
+    const model =
+      typeof metrics.advisorModel === "string" && metrics.advisorModel
+        ? metrics.advisorModel
+        : null;
+    let suggestions: AdvisorSuggestion[] = [];
+    if (typeof metrics.advisorSuggestionsJson === "string" && metrics.advisorSuggestionsJson) {
+      try {
+        const parsed = JSON.parse(metrics.advisorSuggestionsJson);
+        if (Array.isArray(parsed)) {
+          suggestions = parsed as AdvisorSuggestion[];
+        }
+      } catch {
+        suggestions = [];
+      }
+    }
+    return { status, note, model, suggestions };
+  }
+  return { status: null, note: null, model: null, suggestions: [] };
+}
+
+export function extractLoopRewindAlerts(events: JobEvent[]): JobEvent[] {
+  return events.filter((e) => e.stage === "loop");
 }
 
 export interface UncompressedSavingsInfo {
@@ -265,37 +333,67 @@ export function humanizeGateName(gateName: string): string {
   return spaced ? spaced.charAt(0).toUpperCase() + spaced.slice(1) : gateName;
 }
 
-function _formatNullPairs(inner: string): string {
-  return inner
-    .replace(/'/g, "")
+function _formatNullPairs(inner: string, wasTruncated = false): string {
+  const cleanedInner = inner.replace(/^\[|\]$/g, "");
+  const tokens = cleanedInner
     .split(",")
     .map((s) => s.trim())
-    .filter(Boolean)
-    .map((pair) => {
-      const [k, v] = pair.split("=");
-      return k && v && Number.isFinite(Number(v))
-        ? `${k.trim()} (${Number(v).toLocaleString("en-US")})`
-        : pair;
-    })
-    .join(", ");
+    .filter(Boolean);
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const rawTok = tokens[i]!;
+    const stripped = rawTok.replace(/^'|'$/g, "");
+    const isCompleteToken = !wasTruncated || rawTok.endsWith("'") || i < tokens.length - 1;
+    if (!isCompleteToken) continue;
+    const eqIdx = stripped.lastIndexOf("=");
+    if (eqIdx > 0) {
+      const k = stripped.slice(0, eqIdx).trim();
+      const v = stripped.slice(eqIdx + 1).trim();
+      const num = Number(v);
+      if (k && v && Number.isFinite(num)) {
+        out.push(`${k} (${num.toLocaleString("en-US")})`);
+        continue;
+      }
+    }
+    out.push(stripped);
+  }
+  const joined = out.join(", ");
+  return wasTruncated && joined ? `${joined}, ...` : joined;
 }
 
 export function cleanGateDetail(raw: string): string {
-  // Replace raw Python-style list dumps like (dates=[...]; other=[...]) with readable counts.
-  return raw
-    .replace(
-      /\(dates=(none|\[[^\]]*\]);\s*other=(none|\[[^\]]*\])\)/gi,
-      (_m, dPart: string, oPart: string) => {
-        const parts: string[] = [];
-        if (dPart.toLowerCase() !== "none") {
-          parts.push(`dates: ${_formatNullPairs(dPart.slice(1, -1))}`);
-        }
-        if (oPart.toLowerCase() !== "none") {
-          parts.push(`other: ${_formatNullPairs(oPart.slice(1, -1))}`);
-        }
-        return parts.length > 0 ? `- ${parts.join("; ")}` : "";
-      },
-    )
+  // Replace complete or 240-char-truncated Python list dumps like (dates=[...]; other=[...) safely.
+  let out = raw.replace(
+    /\(dates=(none|\[[^\]]*\]);\s*other=(none|\[[^\]]*\])\)/gi,
+    (_m, dPart: string, oPart: string) => {
+      const parts: string[] = [];
+      if (dPart.toLowerCase() !== "none") {
+        parts.push(`dates: ${_formatNullPairs(dPart, false)}`);
+      }
+      if (oPart.toLowerCase() !== "none") {
+        parts.push(`other: ${_formatNullPairs(oPart, false)}`);
+      }
+      return parts.length > 0 ? `- ${parts.join("; ")}` : "";
+    },
+  );
+
+  // Fallback for truncated 240-char strings missing closing `]` or `)`
+  out = out.replace(
+    /\(dates=(none|\[[^\]\n]*\]?);\s*other=(none|\[[^\n]*)$/gi,
+    (_m, dPart: string, oPart: string) => {
+      const parts: string[] = [];
+      if (dPart.toLowerCase() !== "none") {
+        parts.push(`dates: ${_formatNullPairs(dPart, !dPart.endsWith("]"))}`);
+      }
+      if (oPart.toLowerCase() !== "none") {
+        const inner = oPart.replace(/\)[^\n]*$/, "");
+        parts.push(`other: ${_formatNullPairs(inner, !inner.endsWith("]"))}`);
+      }
+      return parts.length > 0 ? `- ${parts.join("; ")}` : "";
+    },
+  );
+
+  return out
     .replace(/ZSTD=True/g, "Zstd compressed")
     .replace(/→/g, "->")
     .replace(/≥/g, ">=")
@@ -657,6 +755,13 @@ export function buildCleaningRoadmap(params: {
   const s6 = nodeState(6);
   const s7 = nodeState(7);
 
+  const revisedNodes = new Set<RoadmapNodeId>();
+  for (const rw of audit?.criticSummary?.stageRewinds ?? []) {
+    if (rw.outcome === "applied_and_rerun") {
+      revisedNodes.add(pipelineStageToRoadmapNode(rw.targetStage));
+    }
+  }
+
   return [
     {
       id: "upload",
@@ -698,6 +803,7 @@ export function buildCleaningRoadmap(params: {
       title: "Headers",
       shortSubtitle: "Tidying column names",
       state: s3,
+      revised: revisedNodes.has("structure"),
       headlineMetric: metricForState(
         s3,
         structCount > 0 ? `${structCount} rule${structCount === 1 ? "" : "s"}` : "Done",
@@ -711,6 +817,7 @@ export function buildCleaningRoadmap(params: {
       title: "Blanks & Text",
       shortSubtitle: "Cleaning blanks & typos",
       state: s4,
+      revised: revisedNodes.has("hygiene"),
       headlineMetric: metricForState(
         s4,
         hygAffected > 0 ? `${formatCount(hygAffected)} fixed` : "Done",
@@ -724,6 +831,7 @@ export function buildCleaningRoadmap(params: {
       title: "Numbers & Dates",
       shortSubtitle: "Fixing numbers & dates",
       state: s5,
+      revised: revisedNodes.has("types"),
       headlineMetric: metricForState(
         s5,
         typeCount > 0 ? `${typeCount} cast${typeCount === 1 ? "" : "s"}` : "Done",
@@ -737,6 +845,7 @@ export function buildCleaningRoadmap(params: {
       title: "Gaps & Outliers",
       shortSubtitle: "Filling gaps & spotting outliers",
       state: s6,
+      revised: revisedNodes.has("math_recovery"),
       headlineMetric: metricForState(
         s6,
         mathRecovered > 0 ? `${formatCount(mathRecovered)} filled` : "Done",
@@ -750,6 +859,7 @@ export function buildCleaningRoadmap(params: {
       title: "Final Checks",
       shortSubtitle: "Checking output & packaging",
       state: s7,
+      revised: revisedNodes.has("verify_ready"),
       headlineMetric: audit
         ? `${audit.qualityGates.filter((g) => g.passed).length}/${audit.qualityGates.length} passed`
         : metricForState(s7, null),

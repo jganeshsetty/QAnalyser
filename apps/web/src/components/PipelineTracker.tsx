@@ -31,6 +31,7 @@ import {
 import {
   buildCleaningRoadmap,
   buildSimpleFourStageSummary,
+  extractLoopRewindAlerts,
   extractUncompressedSavings,
 } from "../lib/roadmapBuilder";
 import { cn } from "../lib/utils";
@@ -162,6 +163,11 @@ export function PipelineTracker({
     [audit, events],
   );
 
+  const stageRewinds = audit?.criticSummary?.stageRewinds ?? [];
+  const liveLoopAlerts = React.useMemo(
+    () => extractLoopRewindAlerts(events),
+    [events],
+  );
   const totalTokens = job.llmPromptTokens + job.llmCompletionTokens;
   const criticActive =
     audit?.criticSummary?.provider === "gemini" ||
@@ -406,6 +412,47 @@ export function PipelineTracker({
                 {job.errorMessage ?? "An unexpected error occurred on the server."}
               </p>
             </div>
+          </div>
+        )}
+
+        {/* Live Critic Stage-Rewind Banner (Metadata-only Self-Correction) */}
+        {(stageRewinds.length > 0 || liveLoopAlerts.length > 0) && (
+          <div className="border border-[var(--border-frame)] bg-surface-muted px-4 py-3.5 space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono text-[10px] uppercase tracking-[0.08em] text-ink">
+                Self-Correction Rewind · Metadata-Only
+              </span>
+              <Badge variant="accent">
+                {stageRewinds.length > 0
+                  ? `${stageRewinds.length} stage revision(s)`
+                  : "Re-running from raw input"}
+              </Badge>
+            </div>
+            {stageRewinds.length > 0 ? (
+              <ul className="space-y-1.5 text-xs text-ink-muted">
+                {stageRewinds.map((rw, idx) => (
+                  <li key={`rw-live-${idx}`} className="flex flex-wrap items-center gap-2">
+                    <Badge variant="neutral" className="font-mono text-[10px]">
+                      {rw.stageLabel}
+                    </Badge>
+                    <span className="text-ink">{rw.mistake}</span>
+                    {rw.columns.length > 0 && (
+                      <span className="font-mono text-[11px] text-ink-muted">
+                        ({rw.columns.slice(0, 4).join(", ")})
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <ul className="space-y-1 text-xs text-ink-muted">
+                {liveLoopAlerts.slice(-3).map((ev) => (
+                  <li key={`loop-ev-${ev.id}`} className="text-ink">
+                    {ev.message}
+                  </li>
+                ))}
+              </ul>
+            )}
           </div>
         )}
 

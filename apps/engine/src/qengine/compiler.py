@@ -156,20 +156,74 @@ def _is_signal_column(col: str) -> bool:
     return any(h in low for h in _SIGNAL_COLUMN_HINTS)
 
 
+def compute_locked_intents(
+    baseline_recipe: CleaningRecipe | None,
+    submitted_recipe: CleaningRecipe,
+) -> list[tuple[str, str | None, str]]:
+    """Compute user-locked (rule_id, column, op) intents from edits vs baseline recipe."""
+    if baseline_recipe is None:
+        return []
+    base_by_id = {r.id: r for r in baseline_recipe.rules}
+    locked: list[tuple[str, str | None, str]] = []
+    seen: set[tuple[str, str | None, str]] = set()
+    for rule in submitted_recipe.rules:
+        col = getattr(rule, "column", None)
+        base_rule = base_by_id.get(rule.id)
+        changed = False
+        if base_rule is None:
+            changed = True
+        elif base_rule.enabled != rule.enabled or base_rule.op != rule.op:
+            changed = True
+        elif getattr(base_rule, "column", None) != col:
+            changed = True
+        if changed:
+            item = (rule.id, col, rule.op)
+            if item not in seen:
+                seen.add(item)
+                locked.append(item)
+    return locked
+
+
 def _apply_precompile_critic_patches(
     recipe: CleaningRecipe,
     *,
     initial_columns: Sequence[str],
     disable_rule_ids: Sequence[str],
+    enable_rule_ids: Sequence[str],
     add_rules: Sequence[dict[str, Any]],
     strict_privacy: bool,
     column_null_rates: dict[str, float] | None,
+    locked_intents: Sequence[tuple[str, str | None, str]] | None = None,
 ) -> tuple[CleaningRecipe, list[str], list[str]]:
     """Apply whitelisted critic patches before compilation, recording applied & rejected patches."""
     applied_patches: list[str] = []
     rejected_patches: list[str] = []
     null_rates = column_null_rates or {}
     rules = list(recipe.rules)
+    rename_pairs: dict[str, str] = {}
+    reverse_rename: dict[str, str] = {}
+    for r in rules:
+        if getattr(r, "op", None) == "rename_column":
+            rename_pairs[r.column] = r.new_name
+            reverse_rename[r.new_name] = r.column
+
+    locked_ids: set[str] = set()
+    locked_col_ops: set[tuple[str, str]] = set()
+    locked_global_ops: set[str] = set()
+    for raw_rid, raw_col, raw_op in (locked_intents or ()):
+        if raw_rid:
+            locked_ids.add(str(raw_rid).strip())
+        op_s = str(raw_op or "").strip()
+        if raw_col:
+            c_norm = str(raw_col).strip()
+            locked_col_ops.add((c_norm.lower(), op_s))
+            if c_norm in rename_pairs:
+                locked_col_ops.add((rename_pairs[c_norm].lower(), op_s))
+            if c_norm in reverse_rename:
+                locked_col_ops.add((reverse_rename[c_norm].lower(), op_s))
+        elif op_s:
+            locked_global_ops.add(op_s)
+
     known_columns = set(initial_columns) | {
         getattr(r, "new_name", "") for r in rules if getattr(r, "op", None) == "rename_column"
     }
@@ -184,6 +238,11 @@ def _apply_precompile_critic_patches(
             rejected_patches.append(f"Unknown rule ID {rid!r}")
             continue
         rule = rules[idx]
+        if rid in locked_ids:
+            rejected_patches.append(
+                f"User lock blocked disabling {rule.op} ({rid}) on {getattr(rule, 'column', None) or 'dataset'}"
+            )
+            continue
         if rule.op == "mask_pii":
             rejected_patches.append(
                 f"Policy blocked disabling PII rule {rid!r} on {rule.column!r}"
@@ -199,6 +258,33 @@ def _apply_precompile_critic_patches(
         rules[idx] = rule.model_copy(update={"enabled": False})
         applied_patches.append(
             f"Disabled {rule.op} ({rid}) on {getattr(rule, 'column', None) or 'dataset'}"
+        )
+
+    for raw_id in enable_rule_ids:
+        rid = str(raw_id or "").strip()
+        if not rid:
+            continue
+        idx = by_id.get(rid)
+        if idx is None:
+            rejected_patches.append(f"Unknown rule ID in enable_rule_ids: {rid!r}")
+            continue
+        rule = rules[idx]
+        r_col = getattr(rule, "column", None)
+        if rid in locked_ids or (
+            r_col and (r_col.strip().lower(), rule.op) in locked_col_ops
+        ) or (not r_col and rule.op in locked_global_ops):
+            rejected_patches.append(
+                f"User lock blocked enabling {rule.op} ({rid}) on {r_col or 'dataset'}"
+            )
+            continue
+        if rule.op in _DISALLOWED_CRITIC_ADD_OPS:
+            rejected_patches.append(f"Policy blocked enabling destructive critic op: {rule.op!r}")
+            continue
+        if rule.enabled:
+            continue
+        rules[idx] = rule.model_copy(update={"enabled": True})
+        applied_patches.append(
+            f"Enabled {rule.op} ({rid}) on {r_col or 'dataset'}"
         )
 
     dropped_cols: set[str] = set()
@@ -231,6 +317,13 @@ def _apply_precompile_critic_patches(
             continue
 
         col_name = str(raw_rule.get("column") or "")
+        if (
+            col_name and (col_name.strip().lower(), str(op)) in locked_col_ops
+        ) or (not col_name and str(op) in locked_global_ops):
+            rejected_patches.append(
+                f"User lock blocked adding {op!r} on {col_name or 'dataset'}"
+            )
+            continue
         if col_name and col_name not in known_columns:
             rejected_patches.append(
                 f"Schema validation rejected unknown column {col_name!r} in add_rule"
@@ -377,9 +470,11 @@ def compile_recipe(
     *,
     pii_salt: str,
     disable_rule_ids: Sequence[str] | None = None,
+    enable_rule_ids: Sequence[str] | None = None,
     add_rules: Sequence[dict[str, Any]] | None = None,
     strict_privacy: bool = False,
     column_null_rates: dict[str, float] | None = None,
+    locked_intents: Sequence[tuple[str, str | None, str]] | None = None,
 ) -> CompiledPlan:
     """Validate a CleaningRecipe and compile all enabled rules into safe parameterized steps."""
     if isinstance(recipe_input, dict):
@@ -406,14 +501,16 @@ def compile_recipe(
 
     applied_patches: list[str] = []
     rejected_patches: list[str] = []
-    if disable_rule_ids or add_rules:
+    if disable_rule_ids or enable_rule_ids or add_rules:
         recipe, applied_patches, rejected_patches = _apply_precompile_critic_patches(
             recipe,
             initial_columns=initial_columns,
             disable_rule_ids=disable_rule_ids or (),
+            enable_rule_ids=enable_rule_ids or (),
             add_rules=add_rules or (),
             strict_privacy=strict_privacy,
             column_null_rates=column_null_rates,
+            locked_intents=locked_intents,
         )
 
     live_cols = list(initial_columns)

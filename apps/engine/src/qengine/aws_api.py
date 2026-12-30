@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Sequence
 import hashlib
 import hmac
 import json
@@ -37,11 +38,12 @@ from qengine.batch import (
     write_batch_job_spec,
 )
 from qengine.cloudfront import sign_cloudfront_download_url
-from qengine.compiler import UnsafeRecipeError
+from qengine.compiler import UnsafeRecipeError, compute_locked_intents
 from qengine.config import EngineSettings
-from qengine.critic import run_execute_with_critic
+from qengine.critic import AdvisorResult, advise_pre_execution_recipe, run_execute_with_critic
 from qengine.lineage import canonical_json_bytes, sha256_bytes
 from qengine.models import (
+    AdvisorSuggestion,
     CleaningRecipe,
     CleaningRule,
     DatasetFingerprint,
@@ -442,11 +444,100 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             if not (r["parent_file_id"] if "parent_file_id" in r.keys() else None)
         ]
 
+    def _extract_advisor_from_events(
+        job_id: str,
+    ) -> tuple[
+        Literal["applied", "skipped_no_key", "skipped_timeout_fallback", "skipped_error"] | None,
+        str | None,
+        list[AdvisorSuggestion],
+        str | None,
+    ]:
+        detail = store.get_job_detail(job_id)
+        events = detail.get("events", []) if detail else []
+        for ev in reversed(events):
+            if ev.get("stage") != "advisor":
+                continue
+            metrics = ev.get("metrics") or {}
+            status_raw = metrics.get("advisorStatus")
+            status_val = (
+                status_raw
+                if status_raw in {"applied", "skipped_no_key", "skipped_timeout_fallback", "skipped_error"}
+                else None
+            )
+            note_val = str(metrics.get("advisorNote") or ev.get("message") or "")[:600] or None
+            model_val = str(metrics.get("advisorModel") or "") or None
+            suggestions: list[AdvisorSuggestion] = []
+            raw_json = metrics.get("advisorSuggestionsJson")
+            if isinstance(raw_json, str) and raw_json:
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, list):
+                        for item in parsed[:30]:
+                            suggestions.append(AdvisorSuggestion.model_validate(item))
+                except Exception:
+                    suggestions = []
+            return status_val, note_val, suggestions, model_val
+        return None, None, [], None
+
+    def _run_advisor_and_emit(
+        job_id: str,
+        fp: DatasetFingerprint,
+        baseline_recipe: CleaningRecipe,
+        dataset_name: str,
+    ) -> tuple[CleaningRecipe, RecipeSource, AdvisorResult]:
+        adv_res = advise_pre_execution_recipe(
+            cfg,
+            fp,
+            baseline_recipe,
+            dataset_name=dataset_name,
+            timeout_sec=6.0,
+        )
+        if adv_res.status != "skipped_no_key":
+            level: Literal["info", "warning", "metric"] = (
+                "warning"
+                if adv_res.status in ("skipped_timeout_fallback", "skipped_error")
+                else ("metric" if adv_res.suggestions else "info")
+            )
+            msg = adv_res.note or (
+                f"AI Advisor refined {len(adv_res.suggestions)} rule(s) before review."
+                if adv_res.suggestions
+                else "AI Advisor verified baseline recipe."
+            )
+            suggestions_json = json.dumps(
+                [s.model_dump(by_alias=True, mode="json") for s in adv_res.suggestions],
+                separators=(",", ":"),
+            )
+            store.append_event(
+                job_id,
+                "advisor",
+                level,
+                msg,
+                {
+                    "advisorStatus": adv_res.status,
+                    "advisorNote": (adv_res.note or msg)[:600],
+                    "advisorModel": adv_res.model or "",
+                    "advisorSuggestionCount": len(adv_res.suggestions),
+                    "advisorSuggestionsJson": suggestions_json[:8000],
+                },
+            )
+        source: RecipeSource = (
+            "llm_gemini"
+            if (adv_res.status == "applied" and adv_res.suggestions)
+            else "deterministic_fallback"
+        )
+        return adv_res.recipe, source, adv_res
+
     def _run_execute_pipeline(
         job_id: str,
         recipe: CleaningRecipe,
         fp: DatasetFingerprint,
         source: RecipeSource,
+        *,
+        locked_intents: Sequence[tuple[str, str | None, str]] | None = None,
+        advisor_status: Literal["applied", "skipped_no_key", "skipped_timeout_fallback", "skipped_error"] | None = None,
+        advisor_note: str | None = None,
+        advisor_suggestions: Sequence[AdvisorSuggestion] | None = None,
+        llm_model: str | None = None,
     ) -> None:
         job_row = store.get_job_row(job_id)
         if not job_row:
@@ -457,7 +548,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
         def on_progress(pct: int, stage: str, msg: str) -> None:
             status = "verifying" if stage == "verifying" else "cleaning"
             store.update_job_progress(job_id, status=status, stage_progress=pct)
-            store.append_event(job_id, stage, "info", msg)
+            store.append_event(job_id, stage, "warning" if stage == "loop" else "info", msg)
             store.extend_job_expiry(job_id, _iso_z(_utc_now() + timedelta(hours=cfg.max_object_expiry_hours)))
 
         try:
@@ -470,6 +561,11 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 recipe=recipe,
                 fingerprint=fp,
                 planner_source=source,
+                locked_intents=locked_intents,
+                advisor_status=advisor_status,
+                advisor_note=advisor_note,
+                advisor_suggestions=advisor_suggestions,
+                llm_model=llm_model,
                 output_prefix=job_row["output_prefix"],
                 artifact_prefix=job_row["artifact_prefix"],
                 progress_cb=on_progress,
@@ -589,14 +685,18 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 anomalies_caught=fp.anomalies_count,
                 rows_input=fp.unified_row_count,
             )
-            store.append_event(
-                job_id,
-                "planning",
-                "info",
-                f"Pass 1 complete ({fp.unified_row_count:,} rows, {fp.unified_column_count} cols). Generating deterministic cleaning recipe (0 LLM tokens).",
+            planner_msg = (
+                f"Pass 1 complete ({fp.unified_row_count:,} rows, {fp.unified_column_count} cols). "
+                "Synthesizing baseline recipe & consulting metadata-only AI Advisor (0 raw rows)."
+                if cfg.llm_provider.strip().lower() == "gemini"
+                else f"Pass 1 complete ({fp.unified_row_count:,} rows, {fp.unified_column_count} cols). Generating deterministic cleaning recipe (0 LLM tokens)."
             )
+            store.append_event(job_id, "planning", "info", planner_msg)
 
-            recipe = build_deterministic_recipe(fp)
+            baseline_recipe = build_deterministic_recipe(fp)
+            recipe, recipe_source, adv_res = _run_advisor_and_emit(
+                job_id, fp, baseline_recipe, job_row["dataset_name"]
+            )
             recipe_dump = recipe.model_dump(by_alias=True, mode="json")
             recipe_sha = sha256_bytes(canonical_json_bytes(recipe_dump))
             is_auto = job_row["mode"] == "auto_apply"
@@ -605,10 +705,11 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                 job_id,
                 recipe_json=json.dumps(recipe_dump, separators=(",", ":")),
                 recipe_sha256=recipe_sha,
-                source="deterministic_fallback",
+                source=recipe_source,
                 approved=is_auto,
                 next_status="cleaning" if is_auto else "awaiting_review",
                 next_progress=45 if is_auto else 40,
+                llm_model=adv_res.model,
             )
             if is_auto:
                 store.append_event(
@@ -617,7 +718,16 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                     "info",
                     f"Auto-applying {len(recipe.rules)} validated rule(s) ({recipe_sha[:12]}).",
                 )
-                _run_execute_pipeline(job_id, recipe, fp, "deterministic_fallback")
+                _run_execute_pipeline(
+                    job_id,
+                    recipe,
+                    fp,
+                    recipe_source,
+                    advisor_status=adv_res.status,
+                    advisor_note=adv_res.note,
+                    advisor_suggestions=adv_res.suggestions,
+                    llm_model=adv_res.model,
+                )
             else:
                 store.append_event(
                     job_id,
@@ -1228,6 +1338,15 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
 
         recipe_dump = candidate.model_dump(by_alias=True, mode="json")
         recipe_sha = sha256_bytes(canonical_json_bytes(recipe_dump))
+        baseline_recipe: CleaningRecipe | None = None
+        if existing_recipe_row:
+            try:
+                baseline_recipe = CleaningRecipe.model_validate_json(existing_recipe_row["recipe_json"])
+            except Exception:
+                baseline_recipe = None
+        locked_intents = compute_locked_intents(baseline_recipe, candidate)
+        adv_status, adv_note, adv_suggestions, adv_model = _extract_advisor_from_events(job_id)
+
         source: RecipeSource = (
             existing_recipe_row["source"]
             if existing_recipe_row and existing_recipe_row["recipe_sha256"] == recipe_sha
@@ -1242,6 +1361,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             approved=True,
             next_status="cleaning",
             next_progress=45,
+            llm_model=adv_model,
         )
         enabled_count = sum(1 for r in candidate.rules if r.enabled)
         store.append_event(
@@ -1275,6 +1395,11 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                     "plannerSource": source,
                     "fingerprintKey": fp_key,
                     "recipeKey": rec_key,
+                    "lockedIntents": [[rid, col, op] for rid, col, op in locked_intents],
+                    "advisorStatus": adv_status,
+                    "advisorNote": adv_note,
+                    "advisorSuggestions": [s.model_dump(by_alias=True, mode="json") for s in adv_suggestions],
+                    "llmModel": adv_model,
                     "files": [m.model_dump(mode="json") for m in manifest_exec],
                 },
             )
@@ -1290,7 +1415,17 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             await job_queue.enqueue(
                 job_id=job_id,
                 task_kind="execute",
-                fn=lambda: _run_execute_pipeline(job_id, candidate, fp, source),
+                fn=lambda: _run_execute_pipeline(
+                    job_id,
+                    candidate,
+                    fp,
+                    source,
+                    locked_intents=locked_intents,
+                    advisor_status=adv_status,
+                    advisor_note=adv_note,
+                    advisor_suggestions=adv_suggestions,
+                    llm_model=adv_model,
+                ),
                 on_queued=lambda pos: store.append_event(
                     job_id,
                     "queued",
@@ -1434,7 +1569,7 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             msg = str(payload.get("message") or "Batch worker running")[:500]
             status = "profiling" if stage == "profiling" else ("verifying" if stage == "verifying" else "cleaning")
             store.update_job_progress(job_id, status=status, stage_progress=pct)
-            store.append_event(job_id, stage, "info", msg)
+            store.append_event(job_id, stage, "warning" if stage == "loop" else "info", msg)
             return {"ok": True}
 
         if event == "profile_completed":
@@ -1445,9 +1580,15 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             fp_bytes = storage.get_bytes(fp_key, max_bytes=16 * 1024 * 1024)
             rec_bytes = storage.get_bytes(rec_key, max_bytes=16 * 1024 * 1024)
             fp = DatasetFingerprint.model_validate_json(fp_bytes)
-            recipe = CleaningRecipe.model_validate_json(rec_bytes)
+            baseline_recipe = CleaningRecipe.model_validate_json(rec_bytes)
+            recipe, recipe_source, adv_res = _run_advisor_and_emit(
+                job_id, fp, baseline_recipe, job_row["dataset_name"]
+            )
             fp_json = json.dumps(fp.model_dump(by_alias=True, mode="json"), separators=(",", ":"))
             recipe_dump = recipe.model_dump(by_alias=True, mode="json")
+            rec_bytes_out = json.dumps(recipe_dump, separators=(",", ":")).encode("utf-8")
+            if adv_res.status == "applied" and adv_res.suggestions:
+                storage.put_bytes(rec_bytes_out, rec_key, "application/json")
             recipe_sha = sha256_bytes(canonical_json_bytes(recipe_dump))
             is_auto = job_row["mode"] == "auto_apply"
             store.save_fingerprint(
@@ -1463,12 +1604,13 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
             )
             store.save_recipe(
                 job_id,
-                recipe_json=json.dumps(recipe_dump, separators=(",", ":")),
+                recipe_json=rec_bytes_out.decode("utf-8"),
                 recipe_sha256=recipe_sha,
-                source="deterministic_fallback",
+                source=recipe_source,
                 approved=is_auto,
                 next_status="cleaning" if is_auto else "awaiting_review",
                 next_progress=45 if is_auto else 40,
+                llm_model=adv_res.model,
             )
             if is_auto and cfg.batch_enabled:
                 file_rows_auto = [
@@ -1486,9 +1628,13 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
                         "mode": job_row["mode"],
                         "artifactPrefix": job_row["artifact_prefix"],
                         "outputPrefix": job_row["output_prefix"],
-                        "plannerSource": "deterministic_fallback",
+                        "plannerSource": recipe_source,
                         "fingerprintKey": fp_key,
                         "recipeKey": rec_key,
+                        "advisorStatus": adv_res.status,
+                        "advisorNote": adv_res.note,
+                        "advisorSuggestions": [s.model_dump(by_alias=True, mode="json") for s in adv_res.suggestions],
+                        "llmModel": adv_res.model,
                         "files": [m.model_dump(mode="json") for m in manifest_auto],
                     },
                 )

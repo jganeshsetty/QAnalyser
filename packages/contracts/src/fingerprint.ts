@@ -206,6 +206,9 @@ export const FunctionalDependencySchema = z
   .strict();
 export type FunctionalDependency = z.infer<typeof FunctionalDependencySchema>;
 
+export const SchemaCompatibilitySchema = z.enum(["uniform", "minor_drift", "disjoint_tables"]);
+export type SchemaCompatibility = z.infer<typeof SchemaCompatibilitySchema>;
+
 export const DatasetFingerprintSchema = z
   .object({
     schemaVersion: z.literal("1.0"),
@@ -216,6 +219,7 @@ export const DatasetFingerprintSchema = z
     totalFiles: z.number().int().positive(),
     totalBytes: z.number().int().nonnegative(),
     isSampled: z.boolean().default(false),
+    schemaCompatibility: SchemaCompatibilitySchema.default("uniform"),
     emptyRowCount: z.number().int().nonnegative().default(0),
     exactDuplicateRowCount: z.number().int().nonnegative(),
     exactDuplicateRate: z.number().min(0).max(1),

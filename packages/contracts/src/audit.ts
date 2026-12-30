@@ -77,6 +77,41 @@ export const AppliedRuleAuditSchema = z
   .strict();
 export type AppliedRuleAudit = z.infer<typeof AppliedRuleAuditSchema>;
 
+export const PipelineStageIdSchema = z.enum([
+  "headers_drop",
+  "nulls_text",
+  "types_dates",
+  "math_outliers",
+  "dedup_privacy",
+  "ml_prep",
+]);
+export type PipelineStageId = z.infer<typeof PipelineStageIdSchema>;
+
+export const AdvisorSuggestionSchema = z
+  .object({
+    stageId: PipelineStageIdSchema,
+    action: z.enum(["add", "enable", "disable", "info"]),
+    op: z.string().min(1).max(64),
+    column: z.string().max(128).nullable().optional(),
+    applied: z.boolean().default(true),
+    rationale: z.string().min(1).max(320),
+  })
+  .strict();
+export type AdvisorSuggestion = z.infer<typeof AdvisorSuggestionSchema>;
+
+export const StageRewindEventSchema = z
+  .object({
+    iteration: z.number().int().min(1).max(5),
+    targetStage: PipelineStageIdSchema,
+    stageLabel: z.string().min(1).max(80),
+    mistake: z.string().min(1).max(400),
+    columns: z.array(z.string().max(128)).max(30).default([]),
+    patchCount: z.number().int().nonnegative(),
+    outcome: z.enum(["applied_and_rerun", "blocked_by_policy", "skipped_noop"]),
+  })
+  .strict();
+export type StageRewindEvent = z.infer<typeof StageRewindEventSchema>;
+
 export const CriticSummarySchema = z
   .object({
     status: z.enum([
@@ -96,6 +131,13 @@ export const CriticSummarySchema = z
     documentOnly: z.array(z.string().max(400)).max(30),
     notes: z.string().max(1000),
     rawRowsSentToLlm: z.literal(0),
+    advisorStatus: z
+      .enum(["applied", "skipped_no_key", "skipped_timeout_fallback", "skipped_error"])
+      .nullable()
+      .optional(),
+    advisorNote: z.string().max(600).nullable().optional(),
+    advisorSuggestions: z.array(AdvisorSuggestionSchema).max(30).default([]),
+    stageRewinds: z.array(StageRewindEventSchema).max(15).default([]),
   })
   .strict();
 export type CriticSummary = z.infer<typeof CriticSummarySchema>;

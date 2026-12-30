@@ -11,20 +11,24 @@ from unittest.mock import patch
 import httpx
 import pytest
 
-from qengine.compiler import compile_recipe
+from qengine.compiler import compile_recipe, compute_locked_intents
 from qengine.config import EngineSettings
 from qengine.critic import (
     MAX_CRITIC_ITERATIONS,
+    advise_pre_execution_recipe,
+    build_advisor_payload,
     build_critic_payload,
     request_gemini_critic,
     request_gemini_critic_detailed,
     run_execute_with_critic,
 )
+from qengine.executor import run_execute_job
 from qengine.lineage import compute_recipe_sha256, sha256_file_streaming
 from qengine.models import (
     ComplianceAuditReport,
     DatasetFingerprint,
     DeduplicateByKeysRule,
+    ImputeMissingRule,
     InputManifestFile,
 )
 from qengine.planner_client import build_deterministic_recipe
@@ -507,3 +511,335 @@ def test_deterministic_planner_protects_multitable_zip_signal_cols_and_event_use
     assert "order_status" not in dropped
     assert "IDS/IPS Alerts" not in dropped
     assert not any(r.op == "deduplicate_by_keys" and r.enabled for r in recipe.rules)
+
+
+def test_batched_non_nulls_and_min_per_file_stratified_sampling(tmp_path: Path) -> None:
+    """Small lookup files alongside >250k-row tables must still get min 200 stratified samples & exact non-nulls."""
+    settings = _make_settings(tmp_path, llm_provider="none", api_key="")
+    storage = LocalStorageBackend(Path(settings.local_storage_dir))
+
+    big_csv = tmp_path / "big_events.csv"
+    with big_csv.open("w", encoding="utf-8") as fh:
+        fh.write("shared_id,big_val\n")
+        for i in range(255_000):
+            fh.write(f"id_{i},1\n")
+
+    small_csv = tmp_path / "tiny_lookup.csv"
+    with small_csv.open("w", encoding="utf-8") as fh:
+        fh.write("shared_id,small_lookup\n")
+        for i in range(50):
+            fh.write(f"lu_{i},cat_{i % 3}\n")
+
+    storage.put_file(big_csv, "raw/strat/big_events.csv", "text/csv")
+    storage.put_file(small_csv, "raw/strat/tiny_lookup.csv", "text/csv")
+    manifest = [
+        InputManifestFile(
+            file_id="f_big",
+            relative_path="big_events.csv",
+            file_format="csv",
+            size_bytes=big_csv.stat().st_size,
+            object_key="raw/strat/big_events.csv",
+            client_sha256=sha256_file_streaming(big_csv),
+        ),
+        InputManifestFile(
+            file_id="f_small",
+            relative_path="tiny_lookup.csv",
+            file_format="csv",
+            size_bytes=small_csv.stat().st_size,
+            object_key="raw/strat/tiny_lookup.csv",
+            client_sha256=sha256_file_streaming(small_csv),
+        ),
+    ]
+
+    with DuckDBSession(settings, storage, job_id="strat_prof") as session:
+        fp = run_pass1_profile(session.conn, storage, job_id="job_strat", files=manifest)
+
+    small_prof = next(c for c in fp.columns if c.name == "small_lookup")
+    # 50 non-null rows out of 255,050 -> null_rate must be < 1.0 and exact null_count == 255,000!
+    assert small_prof.null_rate < 1.0
+    assert small_prof.null_count == 255_000
+    assert small_prof.approx_distinct >= 3
+
+
+def test_disjoint_tables_per_table_zip_export_avoids_null_padding(tmp_path: Path) -> None:
+    """Disjoint schemas in a single archive must export separate clean Parquet + CSV tables inside -cleaned.zip."""
+    settings = _make_settings(tmp_path, llm_provider="none", api_key="")
+    storage = LocalStorageBackend(Path(settings.local_storage_dir))
+
+    orders_csv = tmp_path / "orders.csv"
+    orders_csv.write_text(
+        "order_id,amount,category\nORD-1,19.5,Books\nORD-2,42.0,Tech\n",
+        encoding="utf-8",
+    )
+    inv_csv = tmp_path / "inventory.csv"
+    inv_csv.write_text(
+        "sku_code,stock,warehouse\nSKU-1,100,West\nSKU-2,250,East\n",
+        encoding="utf-8",
+    )
+    zip_path = tmp_path / "disjoint_bundle.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(orders_csv, arcname="orders.csv")
+        zf.write(inv_csv, arcname="inventory.csv")
+
+    storage.put_file(zip_path, "raw/dj/disjoint_bundle.zip", "application/zip")
+    manifest = [
+        InputManifestFile(
+            file_id="f_zip",
+            relative_path="disjoint_bundle.zip",
+            file_format="zip",
+            size_bytes=zip_path.stat().st_size,
+            object_key="raw/dj/disjoint_bundle.zip",
+            client_sha256=sha256_file_streaming(zip_path),
+        )
+    ]
+
+    with DuckDBSession(settings, storage, job_id="dj_prof") as session:
+        fp = run_pass1_profile(session.conn, storage, job_id="job_dj", files=manifest)
+
+    assert fp.schema_compatibility == "disjoint_tables"
+    recipe = build_deterministic_recipe(fp)
+    res = run_execute_job(
+        settings,
+        storage,
+        job_id="job_dj",
+        dataset_name="disjoint_bundle",
+        files=manifest,
+        recipe=recipe,
+        fingerprint=fp,
+    )
+    assert res.audit.metrics.rows_input == 4
+    assert res.audit.metrics.rows_output == 4
+    pq_names = {f.file_name for f in res.audit.output_files}
+    assert {"orders_cleaned.parquet", "inventory_cleaned.parquet"} <= pq_names
+    assert res.audit.bundle_file is not None
+    included = set(res.audit.bundle_file.included_files)
+    assert "disjoint-bundle-cleaned/parquet/orders_cleaned.parquet" in included
+    assert "disjoint-bundle-cleaned/parquet/inventory_cleaned.parquet" in included
+    assert "disjoint-bundle-cleaned/csv/orders_cleaned.csv" in included
+    assert "disjoint-bundle-cleaned/csv/inventory_cleaned.csv" in included
+
+
+def test_intent_lock_blocks_critic_new_rule_id_bypass() -> None:
+    """User disabling impute_missing on 'age' must block Critic adding a new impute_missing on 'age' under a fresh ID."""
+    from qengine.models import CleaningRecipe
+
+    baseline = CleaningRecipe(
+        job_id="j_lock",
+        summary="baseline",
+        rules=[
+            ImputeMissingRule(
+                id="imp_age",
+                category="hygiene",
+                severity="medium",
+                rationale="Baseline median fill",
+                column="age",
+                strategy="median",
+                enabled=True,
+            )
+        ],
+    )
+    submitted = baseline.model_copy(
+        update={"rules": [baseline.rules[0].model_copy(update={"enabled": False})]}
+    )
+    locked = compute_locked_intents(baseline, submitted)
+    assert ("imp_age", "age", "impute_missing") in locked
+
+    plan = compile_recipe(
+        submitted,
+        ["age", "city"],
+        pii_salt="salt",
+        enable_rule_ids=["imp_age"],
+        add_rules=[
+            {
+                "id": "critic_bypass_imp_age",
+                "op": "impute_missing",
+                "column": "age",
+                "strategy": "median",
+                "enabled": True,
+            }
+        ],
+        locked_intents=locked,
+    )
+    assert any("User lock blocked enabling impute_missing" in r for r in plan.rejected_patches)
+    assert any("User lock blocked adding 'impute_missing' on age" in r for r in plan.rejected_patches)
+    assert all(not r.enabled for r in plan.recipe.rules)
+
+
+def test_pre_execution_advisor_privacy_and_fail_open(tmp_path: Path) -> None:
+    """Advisor strips raw rows, fails open cleanly on timeout, and returns stage suggestions when healthy."""
+    settings = _make_settings(tmp_path, llm_provider="gemini", api_key="test-adv-key")
+    storage = LocalStorageBackend(Path(settings.local_storage_dir))
+    csv_path = tmp_path / "events.csv"
+    _write_event_log_csv(csv_path)
+    storage.put_file(csv_path, "raw/adv/events.csv", "text/csv")
+    manifest = [
+        InputManifestFile(
+            file_id="f1",
+            relative_path="events.csv",
+            file_format="csv",
+            size_bytes=csv_path.stat().st_size,
+            object_key="raw/adv/events.csv",
+            client_sha256=sha256_file_streaming(csv_path),
+        )
+    ]
+    with DuckDBSession(settings, storage, job_id="adv_prof") as session:
+        fp = run_pass1_profile(session.conn, storage, job_id="job_adv", files=manifest)
+
+    fp_dirty = fp.model_dump(by_alias=True, mode="json")
+    fp_dirty["rawRows"] = [["alice", "192.168.1.10"]]
+    recipe = build_deterministic_recipe(fp)
+    adv_payload = build_advisor_payload(fp_dirty, recipe)
+    assert "rawRows" not in adv_payload
+    assert adv_payload["rawRowsIncluded"] == 0
+
+    def _timeout_post(_self, url: str, *, json: dict, headers: dict):
+        del url, json, headers
+        raise httpx.ReadTimeout("timed out")
+
+    with patch.object(httpx.Client, "post", _timeout_post):
+        res_to = advise_pre_execution_recipe(settings, fp, recipe)
+    assert res_to.status == "skipped_timeout_fallback"
+    assert res_to.recipe == recipe
+    assert "deterministic rules" in (res_to.note or "")
+
+    target_rule = next((r for r in recipe.rules if r.op == "trim_whitespace" and not r.enabled), None)
+    if target_rule is None:
+        target_rule = recipe.rules[0]
+    add_or_toggle = (
+        {"disable_rule_ids": [], "enable_rule_ids": [target_rule.id], "add_rules": [], "notes": "Enabled hygiene helper."}
+        if not target_rule.enabled
+        else {
+            "disable_rule_ids": [],
+            "enable_rule_ids": [],
+            "add_rules": [
+                {
+                    "id": "adv_imp_sig",
+                    "op": "impute_missing",
+                    "column": "ids_ips_alerts",
+                    "strategy": "constant",
+                    "constantValue": "none",
+                }
+            ],
+            "notes": "Filled sparse signal column with constant 'none'.",
+        }
+    )
+
+    def _ok_post(_self, url: str, *, json: dict, headers: dict):
+        del url, json, headers
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json_module.dumps(add_or_toggle)}]}}]},
+        )
+
+    import json as json_module
+
+    with patch.object(httpx.Client, "post", _ok_post):
+        res_ok = advise_pre_execution_recipe(settings, fp, recipe)
+    assert res_ok.status == "applied"
+    assert len(res_ok.suggestions) >= 1
+
+
+def test_critic_stage_targeted_rewind_emits_loop_event_and_history(tmp_path: Path) -> None:
+    """Critic stage_fixes rewinds cleanly from raw input, logs 'loop' event, and records StageRewindEvent."""
+    settings = _make_settings(tmp_path, llm_provider="gemini", api_key="test-key-rewind")
+    storage = LocalStorageBackend(Path(settings.local_storage_dir))
+    csv_path = tmp_path / "events.csv"
+    _write_event_log_csv(csv_path)
+    storage.put_file(csv_path, "raw/rw/events.csv", "text/csv")
+    manifest = [
+        InputManifestFile(
+            file_id="f1",
+            relative_path="events.csv",
+            file_format="csv",
+            size_bytes=csv_path.stat().st_size,
+            object_key="raw/rw/events.csv",
+            client_sha256=sha256_file_streaming(csv_path),
+        )
+    ]
+
+    with DuckDBSession(settings, storage, job_id="rw_prof") as session:
+        fp = run_pass1_profile(session.conn, storage, job_id="job_rw", files=manifest)
+
+    recipe = build_deterministic_recipe(fp)
+    recipe = recipe.model_copy(
+        update={
+            "rules": [
+                DeduplicateByKeysRule(
+                    id="bad_key_dedup",
+                    category="deduplication",
+                    severity="medium",
+                    rationale="Synthetic over-eager dedup rule",
+                    keys=["user_information"],
+                    keep="last",
+                    enabled=True,
+                ),
+                *recipe.rules,
+            ]
+        }
+    )
+
+    progress_events: list[tuple[int, str, str]] = []
+
+    def _on_prog(pct: int, stage: str, msg: str) -> None:
+        progress_events.append((pct, stage, msg))
+
+    call_idx = [0]
+
+    def _mock_post(_self, url: str, *, json: dict, headers: dict):
+        del url, json, headers
+        call_idx[0] += 1
+        if call_idx[0] == 1:
+            body = {
+                "approved": False,
+                "issues_found": ["Key dedup collapsed repeat user events"],
+                "stage_fixes": [
+                    {
+                        "target_stage": "dedup_privacy",
+                        "mistake": "Collapsed non-unique user_information rows",
+                        "columns": ["user_information"],
+                        "disable_rule_ids": ["bad_key_dedup"],
+                    }
+                ],
+                "notes": "Rewinding to dedup_privacy to restore all event rows.",
+            }
+        else:
+            body = {
+                "approved": True,
+                "issues_found": [],
+                "disable_rule_ids": [],
+                "add_rules": [],
+                "stage_fixes": [],
+                "notes": "All 8 event rows restored cleanly.",
+            }
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": json_lib.dumps(body)}]}}]},
+        )
+
+    import json as json_lib
+
+    with patch.object(httpx.Client, "post", _mock_post):
+        res = run_execute_with_critic(
+            settings,
+            storage,
+            job_id="job_rw",
+            dataset_name="events",
+            files=manifest,
+            recipe=recipe,
+            fingerprint=fp,
+            advisor_status="applied",
+            advisor_note="Checked baseline rules.",
+            progress_cb=_on_prog,
+        )
+
+    assert res.audit.metrics.rows_output == 8
+    assert res.audit.critic_summary is not None
+    assert res.audit.critic_summary.status == "revised"
+    assert res.audit.critic_summary.iterations == MAX_CRITIC_ITERATIONS
+    assert res.audit.critic_summary.advisor_status == "applied"
+    assert len(res.audit.critic_summary.stage_rewinds) == 1
+    rw = res.audit.critic_summary.stage_rewinds[0]
+    assert rw.target_stage == "dedup_privacy"
+    assert rw.outcome == "applied_and_rerun"
+    assert "user_information" in rw.columns
+    assert any(st == "loop" and "Dedup & Privacy" in msg for _, st, msg in progress_events)

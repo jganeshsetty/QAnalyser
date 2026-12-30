@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
-import type {
-  CleaningRule,
-  ComplianceAuditReport,
-  JobEvent,
-  JobSummary,
+import {
+  CriticSummarySchema,
+  DatasetFingerprintSchema,
+  type CleaningRule,
+  type ComplianceAuditReport,
+  type JobEvent,
+  type JobSummary,
 } from "@qanalysis/contracts";
 import {
   PREVIEW_HEAD_BYTES,
@@ -21,6 +23,8 @@ import {
   buildSimpleFourStageSummary,
   cleanGateDetail,
   detectActiveLearnTopicId,
+  extractAdvisorInfo,
+  extractLoopRewindAlerts,
   extractUncompressedSavings,
   getRuleTargetLabel,
   humanizeGateName,
@@ -431,5 +435,177 @@ describe("roadmapBuilder & archive_(3).zip screenshot fixes", () => {
     ]);
     expect(sorted.applied.map((r) => r.ruleId)).toEqual(["a1", "a0"]);
     expect(sorted.skipped.map((r) => r.ruleId)).toEqual(["s1"]);
+  });
+
+  it("handles 240-char truncated unresolved null strings, advisor/loop events, and stage rewind flags cleanly", () => {
+    const truncated =
+      "Unresolved missing values preserved as NULL and documented (dates=none; other=['order_delivered=2965', 'order_approved=160', 'col_cut=12";
+    const cleaned = cleanGateDetail(truncated);
+    expect(cleaned).not.toContain("other=['");
+    expect(cleaned).toContain("order_delivered (2,965)");
+    expect(cleaned).toContain("order_approved (160)");
+    expect(cleaned).not.toContain("col_cut");
+
+    const parsedCritic = CriticSummarySchema.parse({
+      status: "revised",
+      provider: "gemini",
+      model: "gemini-3.1-flash-lite",
+      iterations: 2,
+      issuesFound: ["Collapsed repeated events"],
+      appliedPatches: ["Disabled deduplicate_by_keys on user_information"],
+      rejectedPatches: [],
+      documentOnly: [],
+      notes: "Rewound to Dedup & Privacy and verified output.",
+      rawRowsSentToLlm: 0,
+      advisorStatus: "applied",
+      advisorNote: "Verified multi-table schema.",
+      advisorSuggestions: [
+        {
+          stageId: "headers_drop",
+          action: "disable",
+          op: "drop_column",
+          column: "order_status",
+          applied: true,
+          rationale: "Preserve disjoint cross-table column.",
+        },
+      ],
+      stageRewinds: [
+        {
+          iteration: 1,
+          targetStage: "dedup_privacy",
+          stageLabel: "Dedup & Privacy",
+          mistake: "Collapsed repeated events",
+          columns: ["user_information"],
+          patchCount: 1,
+          outcome: "applied_and_rerun",
+        },
+      ],
+    });
+    expect(parsedCritic.stageRewinds?.[0]?.targetStage).toBe("dedup_privacy");
+
+    const fpCompat = DatasetFingerprintSchema.shape.schemaCompatibility.parse("disjoint_tables");
+    expect(fpCompat).toBe("disjoint_tables");
+
+    const events: JobEvent[] = [
+      {
+        id: 10,
+        jobId: "j1",
+        stage: "advisor",
+        level: "metric",
+        message: "Advisor reviewed recipe.",
+        metrics: {
+          advisorStatus: "applied",
+          advisorNote: "Checked multi-table plan.",
+          advisorSuggestionsJson: JSON.stringify(parsedCritic.advisorSuggestions),
+        },
+        createdAt: "2026-12-30T10:00:00Z",
+      },
+      {
+        id: 11,
+        jobId: "j1",
+        stage: "loop",
+        level: "warning",
+        message: "Critic flagged [Dedup & Privacy]: Collapsed repeated events",
+        createdAt: "2026-12-30T10:00:05Z",
+      },
+    ];
+    const advInfo = extractAdvisorInfo(events);
+    expect(advInfo.status).toBe("applied");
+    expect(advInfo.suggestions).toHaveLength(1);
+    expect(extractLoopRewindAlerts(events)).toHaveLength(1);
+
+    const nodes = buildCleaningRoadmap({
+      fingerprint: null,
+      rules: null,
+      job: {
+        id: "j1",
+        datasetName: "events",
+        mode: "review_rules",
+        status: "completed",
+        stageProgress: 100,
+        totalFiles: 1,
+        totalBytes: 1024,
+        uploadedFiles: 1,
+        uploadedBytes: 1024,
+        qualityScoreBefore: 70,
+        qualityScoreAfter: 95,
+        anomaliesCaught: 2,
+        piiFieldsDetected: 0,
+        piiValuesMasked: 0,
+        rowsInput: 10,
+        rowsOutput: 10,
+        rowsDeduplicated: 0,
+        outputParquetBytes: 512,
+        plannerMode: "llm_gemini",
+        llmPromptTokens: 0,
+        llmCompletionTokens: 0,
+        inputManifestSha256: null,
+        recipeSha256: null,
+        outputSha256: null,
+        errorCode: null,
+        errorMessage: null,
+        expiresAt: "2026-12-31T00:00:00Z",
+        createdAt: "2026-12-30T10:00:00Z",
+        updatedAt: "2026-12-30T10:01:00Z",
+      },
+      events,
+      audit: {
+        schemaVersion: "1.0",
+        jobId: "j1",
+        datasetName: "events",
+        generatedAt: "2026-12-30T10:01:00Z",
+        expiresAt: "2026-12-31T00:00:00Z",
+        lineage: {
+          algorithm: "SHA-256",
+          inputManifestSha256: "a".repeat(64),
+          recipeSha256: "b".repeat(64),
+          outputSha256: "c".repeat(64),
+          lineageChainSha256: "d".repeat(64),
+        },
+        execution: {
+          engineVersion: "0.2.0",
+          duckdbVersion: "1.5.6",
+          memoryLimit: "450MB",
+          outOfCoreSpillUsed: false,
+          durationMs: 1200,
+          plannerSource: "llm_gemini",
+          llmModel: "gemini-3.1-flash-lite",
+          llmPromptTokens: 0,
+          llmCompletionTokens: 0,
+          rawRowsSentToLlm: 0,
+        },
+        metrics: {
+          filesInput: 1,
+          bytesInput: 1024,
+          bytesOutputParquet: 512,
+          compressionRatio: 2,
+          rowsInput: 10,
+          rowsOutput: 10,
+          rowsDeduplicated: 0,
+          anomaliesCaught: 2,
+          piiFieldsDetected: 0,
+          piiValuesMasked: 0,
+          qualityScoreBefore: 70,
+          qualityScoreAfter: 95,
+          qualityDelta: 25,
+        },
+        qualityGates: [],
+        appliedRules: [],
+        approvedRules: [],
+        outputFiles: [],
+        csvFile: null,
+        bundleFile: null,
+        columnDiffs: [],
+        complianceSummary: "Verification gates passed: 0/0. Zero raw rows exposed.",
+        criticSummary: parsedCritic,
+        storagePolicy: {
+          storageClass: "Standard",
+          autoDeleteHours: 24,
+          egressCostUsd: 0,
+        },
+      },
+    });
+    const finalNode = nodes.find((n) => n.id === "verify_ready");
+    expect(finalNode?.revised).toBe(true);
   });
 });

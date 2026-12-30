@@ -40,7 +40,7 @@ import {
   savePreflightPreferences,
   type PreflightPreferences,
 } from "./lib/preflightPresets";
-import { detectActiveLearnTopicId } from "./lib/roadmapBuilder";
+import { detectActiveLearnTopicId, extractAdvisorInfo } from "./lib/roadmapBuilder";
 import { applyTheme, readCurrentTheme, type ThemePreference } from "./lib/theme";
 import { Layout } from "./components/Layout";
 import { LandingPage } from "./components/LandingPage";
@@ -851,27 +851,38 @@ export function App() {
 
                       {hasRecipe && jobDetail.recipe && (
                         <TabsContent value="recipe">
-                          <RecipeReviewPanel
-                            recipe={jobDetail.recipe.recipe}
-                            source={jobDetail.recipe.source}
-                            llmModel={jobDetail.recipe.llmModel}
-                            rules={draftRules}
-                            estimatedRows={
-                              jobDetail.fingerprint?.unifiedRowCount ??
-                              jobDetail.job.rowsInput
-                            }
-                            inputBytes={jobDetail.job.totalBytes}
-                            editable={
-                              jobDetail.job.status === "awaiting_review" &&
-                              !jobDetail.recipe.approved
-                            }
-                            onChangeRules={setDraftRules}
-                            onApprove={() => {
-                              void handleApproveRecipe();
-                            }}
-                            approving={approving}
-                            approveError={approveError}
-                          />
+                          {(() => {
+                            const advInfo = extractAdvisorInfo(jobEvents);
+                            return (
+                              <RecipeReviewPanel
+                                recipe={jobDetail.recipe.recipe}
+                                source={jobDetail.recipe.source}
+                                llmModel={jobDetail.recipe.llmModel}
+                                rules={draftRules}
+                                estimatedRows={
+                                  jobDetail.fingerprint?.unifiedRowCount ??
+                                  jobDetail.job.rowsInput
+                                }
+                                inputBytes={jobDetail.job.totalBytes}
+                                schemaCompatibility={
+                                  jobDetail.fingerprint?.schemaCompatibility ?? null
+                                }
+                                advisorStatus={advInfo.status}
+                                advisorNote={advInfo.note}
+                                advisorSuggestions={advInfo.suggestions}
+                                editable={
+                                  jobDetail.job.status === "awaiting_review" &&
+                                  !jobDetail.recipe.approved
+                                }
+                                onChangeRules={setDraftRules}
+                                onApprove={() => {
+                                  void handleApproveRecipe();
+                                }}
+                                approving={approving}
+                                approveError={approveError}
+                              />
+                            );
+                          })()}
                         </TabsContent>
                       )}
 

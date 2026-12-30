@@ -22,7 +22,7 @@ from qengine.batch import (
 )
 from qengine.config import EngineSettings
 from qengine.critic import run_execute_with_critic
-from qengine.models import CleaningRecipe, DatasetFingerprint, InputManifestFile
+from qengine.models import AdvisorSuggestion, CleaningRecipe, DatasetFingerprint, InputManifestFile
 from qengine.planner_client import build_deterministic_recipe
 from qengine.profiler import run_pass1_profile
 from qengine.queue import purge_job_spill_dirs
@@ -112,7 +112,7 @@ def run_batch_task(
         if _STOP_EVENT.is_set():
             raise InterruptedError("Spot worker received SIGTERM; aborting cleanly for retry.")
         now = time.monotonic()
-        if pct < 100 and (now - last_cb_ts[0]) < 15.0:
+        if stage != "loop" and pct < 100 and (now - last_cb_ts[0]) < 15.0:
             return
         last_cb_ts[0] = now
         _report(
@@ -173,6 +173,23 @@ def run_batch_task(
             fp = DatasetFingerprint.model_validate_json(fp_bytes)
             recipe = CleaningRecipe.model_validate_json(rec_bytes)
             planner_source = str(spec.get("plannerSource") or "deterministic_fallback")
+            locked_intents = [
+                (str(item[0]), str(item[1]) if item[1] is not None else None, str(item[2]))
+                for item in (spec.get("lockedIntents") or [])
+                if isinstance(item, list) and len(item) >= 3
+            ]
+            adv_status_raw = spec.get("advisorStatus")
+            adv_status = (
+                adv_status_raw
+                if adv_status_raw in {"applied", "skipped_no_key", "skipped_timeout_fallback", "skipped_error"}
+                else None
+            )
+            adv_note = str(spec.get("advisorNote") or "")[:600] or None
+            adv_suggestions = [
+                AdvisorSuggestion.model_validate(s)
+                for s in (spec.get("advisorSuggestions") or [])[:30]
+            ]
+            llm_model = str(spec.get("llmModel") or "") or None
 
             res = run_execute_with_critic(
                 cfg,
@@ -183,6 +200,11 @@ def run_batch_task(
                 recipe=recipe,
                 fingerprint=fp,
                 planner_source=planner_source,  # type: ignore[arg-type]
+                locked_intents=locked_intents,
+                advisor_status=adv_status,
+                advisor_note=adv_note,
+                advisor_suggestions=adv_suggestions,
+                llm_model=llm_model,
                 output_prefix=output_prefix,
                 artifact_prefix=artifact_prefix,
                 progress_cb=on_progress,

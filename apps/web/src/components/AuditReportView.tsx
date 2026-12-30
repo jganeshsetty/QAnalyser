@@ -560,6 +560,59 @@ export function AuditReportView({
             {audit.criticSummary.notes && (
               <p className="text-xs text-ink leading-relaxed">{audit.criticSummary.notes}</p>
             )}
+            {audit.criticSummary.advisorStatus &&
+              audit.criticSummary.advisorStatus !== "skipped_no_key" && (
+                <div className="border-t border-[var(--divider-soft)] pt-2 space-y-1 text-xs text-ink-muted">
+                  <p className="font-mono text-[10px] uppercase text-ink">
+                    Pre-Execution Advisor · {audit.criticSummary.advisorStatus.replace(/_/g, " ")}
+                  </p>
+                  {audit.criticSummary.advisorNote && (
+                    <p>{audit.criticSummary.advisorNote}</p>
+                  )}
+                  {(audit.criticSummary.advisorSuggestions ?? []).length > 0 && (
+                    <ul className="list-disc pl-4 space-y-0.5">
+                      {(audit.criticSummary.advisorSuggestions ?? []).map((sug, i) => (
+                        <li key={`adv-sug-${i}`}>
+                          <span className="font-mono text-ink">
+                            [{sug.stageId}] {sug.action} {sug.op}
+                            {sug.column ? ` on ${sug.column}` : ""}
+                          </span>
+                          {" — "}
+                          {sug.rationale}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
+            {(audit.criticSummary.stageRewinds ?? []).length > 0 && (
+              <div className="border-t border-[var(--divider-soft)] pt-2 space-y-1.5 text-xs">
+                <p className="font-mono text-[10px] uppercase text-ink">
+                  Stage-Targeted Rewind History
+                </p>
+                <ul className="space-y-1">
+                  {(audit.criticSummary.stageRewinds ?? []).map((rw, i) => (
+                    <li key={`cp-rw-${i}`} className="flex flex-wrap items-center gap-2 text-ink-muted">
+                      <Badge variant="neutral" className="font-mono text-[10px]">
+                        Iter {rw.iteration} · {rw.stageLabel}
+                      </Badge>
+                      <span className="text-ink">{rw.mistake}</span>
+                      {rw.columns.length > 0 && (
+                        <span className="font-mono text-[11px]">
+                          ({rw.columns.slice(0, 5).join(", ")})
+                        </span>
+                      )}
+                      <Badge
+                        variant={rw.outcome === "applied_and_rerun" ? "success" : "warning"}
+                        className="text-[10px]"
+                      >
+                        {rw.outcome.replace(/_/g, " ")}
+                      </Badge>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             {(audit.criticSummary.appliedPatches.length > 0 ||
               audit.criticSummary.rejectedPatches.length > 0 ||
               audit.criticSummary.documentOnly.length > 0) && (
@@ -808,11 +861,31 @@ export function AuditReportView({
           {audit.criticSummary && (
             <div className="border border-border p-3 text-[11px] space-y-1">
               <p className="font-mono text-[9px] uppercase text-ink-muted">
-                Post-Cleaning Critic ({audit.criticSummary.provider}
+                AI Verification &amp; Self-Correction ({audit.criticSummary.provider}
                 {audit.criticSummary.model ? ` / ${audit.criticSummary.model}` : ""} |{" "}
                 {audit.criticSummary.status.replace(/_/g, " ")} | {audit.criticSummary.iterations} pass(es) | 0 raw rows sent)
               </p>
-              {audit.criticSummary.notes && <p>{audit.criticSummary.notes}</p>}
+              {audit.criticSummary.advisorStatus &&
+                audit.criticSummary.advisorStatus !== "skipped_no_key" && (
+                  <p>
+                    Pre-Execution Advisor ({audit.criticSummary.advisorStatus.replace(/_/g, " ")}):{" "}
+                    {(audit.criticSummary.advisorNote ?? "Completed").replace(/→/g, "->")}
+                  </p>
+                )}
+              {audit.criticSummary.notes && (
+                <p>{audit.criticSummary.notes.replace(/→/g, "->").replace(/×/g, "x")}</p>
+              )}
+              {(audit.criticSummary.stageRewinds ?? []).length > 0 && (
+                <p>
+                  Stage Rewinds:{" "}
+                  {(audit.criticSummary.stageRewinds ?? [])
+                    .map(
+                      (rw) =>
+                        `[${rw.stageLabel}] ${rw.mistake.replace(/→/g, "->")} (${rw.outcome.replace(/_/g, " ")})`,
+                    )
+                    .join("; ")}
+                </p>
+              )}
               {audit.criticSummary.appliedPatches.length > 0 && (
                 <p>Applied: {audit.criticSummary.appliedPatches.join("; ")}</p>
               )}
@@ -836,8 +909,8 @@ export function AuditReportView({
               <thead className="border-b border-border bg-surface-muted font-mono">
                 <tr>
                   <th className="px-2.5 py-1.5">Check</th>
-                  <th className="px-2 py-1.5 whitespace-nowrap">Result</th>
-                  <th className="px-2 py-1.5 text-right whitespace-nowrap">After</th>
+                  <th className="px-2 py-1.5 print-nowrap">Result</th>
+                  <th className="px-2 py-1.5 text-right print-nowrap">After</th>
                   <th className="px-2.5 py-1.5">Details</th>
                 </tr>
               </thead>
@@ -845,7 +918,7 @@ export function AuditReportView({
                 {audit.qualityGates.map((g) => (
                   <tr key={`pr-g-${g.gateName}`}>
                     <td className="px-2.5 py-1.5 font-medium">{humanizeGateName(g.gateName)}</td>
-                    <td className="px-2 py-1.5 font-mono whitespace-nowrap">{g.passed ? "PASS" : "FAIL"}</td>
+                    <td className="px-2 py-1.5 font-mono print-nowrap">{g.passed ? "PASS" : "FAIL"}</td>
                     <td className="px-2 py-1.5 text-right font-mono">{g.afterValue}</td>
                     <td className="px-2.5 py-1.5 text-ink-muted">{cleanGateDetail(g.detail)}</td>
                   </tr>
@@ -864,8 +937,8 @@ export function AuditReportView({
                   <tr>
                     <th className="px-2.5 py-1.5">Column</th>
                     <th className="px-2 py-1.5">Type</th>
-                    <th className="px-2 py-1.5 text-right">Empty (Before -&gt; After)</th>
-                    <th className="px-2 py-1.5 text-right">Errors Cleaned</th>
+                    <th className="px-2 py-1.5 text-right print-nowrap">Empty (Before -&gt; After)</th>
+                    <th className="px-2 py-1.5 text-right print-nowrap">Errors Cleaned</th>
                     <th className="px-2.5 py-1.5">Operations</th>
                   </tr>
                 </thead>
@@ -876,10 +949,10 @@ export function AuditReportView({
                       <td className="px-2 py-1.5 font-mono">
                         {d.typeBefore === d.typeAfter ? d.typeAfter : `${d.typeBefore} -> ${d.typeAfter}`}
                       </td>
-                      <td className="px-2 py-1.5 text-right font-mono">
+                      <td className="px-2 py-1.5 text-right font-mono print-nowrap">
                         {formatCount(d.nullsBefore)} -&gt; {formatCount(d.nullsAfter)}
                       </td>
-                      <td className="px-2 py-1.5 text-right font-mono">
+                      <td className="px-2 py-1.5 text-right font-mono print-nowrap">
                         {d.disguisedNullsBefore > 0
                           ? `${formatCount(d.disguisedNullsBefore)} -> ${formatCount(d.disguisedNullsAfter)}`
                           : "0"}
@@ -907,16 +980,16 @@ export function AuditReportView({
                   <tr>
                     <th className="px-2.5 py-1.5">Action</th>
                     <th className="px-2 py-1.5">Column</th>
-                    <th className="px-2 py-1.5 text-right whitespace-nowrap">Rows</th>
+                    <th className="px-2 py-1.5 text-right print-nowrap">Rows</th>
                     <th className="px-2.5 py-1.5">Summary</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
                   {impactfulRules.map((r) => (
                     <tr key={`pr-r-${r.ruleId}`}>
-                      <td className="px-2.5 py-1.5 font-mono whitespace-nowrap">{r.op}</td>
+                      <td className="px-2.5 py-1.5 font-mono print-nowrap">{r.op}</td>
                       <td className="px-2 py-1.5 font-mono">{r.column ?? "All"}</td>
-                      <td className="px-2 py-1.5 text-right font-mono whitespace-nowrap">{formatCount(r.rowsAffected)}</td>
+                      <td className="px-2 py-1.5 text-right font-mono print-nowrap">{formatCount(r.rowsAffected)}</td>
                       <td className="px-2.5 py-1.5 text-ink-muted">
                         {r.rationale.replace(/→/g, "->").replace(/≥/g, ">=").replace(/×/g, "x")}
                       </td>

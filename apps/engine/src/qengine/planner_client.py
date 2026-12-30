@@ -94,7 +94,9 @@ def build_deterministic_recipe(fingerprint: DatasetFingerprint) -> CleaningRecip
     # ------------------------------------------------------------------
     # PHASE 2: Structural & Schema Preparation
     # ------------------------------------------------------------------
-    has_missing_col_drift = any(d.kind == "missing_column" for d in fingerprint.schema_drift)
+    has_missing_col_drift = any(
+        d.kind in ("missing_column", "extra_column") for d in fingerprint.schema_drift
+    ) or fingerprint.schema_compatibility == "disjoint_tables"
     surviving_cols = []
     dropped_count = 0
     total_cols = len(fingerprint.columns)

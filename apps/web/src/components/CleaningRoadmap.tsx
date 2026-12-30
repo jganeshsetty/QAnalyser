@@ -105,9 +105,16 @@ export function CleaningRoadmap({
                   )}
                 </span>
                 <div className="min-w-0">
-                  <p className="text-sm font-medium text-ink truncate">
-                    {node.title}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="text-sm font-medium text-ink truncate">
+                      {node.title}
+                    </p>
+                    {node.revised && (
+                      <Badge variant="accent" className="text-[10px] px-1.5 py-0">
+                        Revised
+                      </Badge>
+                    )}
+                  </div>
                   <p className="text-xs text-ink-muted truncate">
                     {node.shortSubtitle}
                   </p>

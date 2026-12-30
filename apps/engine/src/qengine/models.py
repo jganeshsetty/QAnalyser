@@ -455,6 +455,7 @@ class DatasetFingerprint(StrictCamelModel):
     total_files: int = Field(gt=0)
     total_bytes: int = Field(ge=0)
     is_sampled: bool = False
+    schema_compatibility: Literal["uniform", "minor_drift", "disjoint_tables"] = "uniform"
     empty_row_count: int = Field(default=0, ge=0)
     exact_duplicate_row_count: int = Field(ge=0)
     exact_duplicate_rate: float = Field(ge=0.0, le=1.0)
@@ -984,6 +985,35 @@ class StoragePolicy(StrictCamelModel):
     egress_cost_usd: Literal[0] = 0
 
 
+PipelineStageId = Literal[
+    "headers_drop",
+    "nulls_text",
+    "types_dates",
+    "math_outliers",
+    "dedup_privacy",
+    "ml_prep",
+]
+
+
+class AdvisorSuggestion(StrictCamelModel):
+    stage_id: PipelineStageId
+    action: Literal["add", "enable", "disable", "info"]
+    op: str = Field(min_length=1, max_length=64)
+    column: str | None = Field(default=None, max_length=128)
+    applied: bool = True
+    rationale: str = Field(min_length=1, max_length=320)
+
+
+class StageRewindEvent(StrictCamelModel):
+    iteration: int = Field(ge=1, le=5)
+    target_stage: PipelineStageId
+    stage_label: str = Field(min_length=1, max_length=80)
+    mistake: str = Field(min_length=1, max_length=400)
+    columns: list[str] = Field(default_factory=list, max_length=30)
+    patch_count: int = Field(ge=0)
+    outcome: Literal["applied_and_rerun", "blocked_by_policy", "skipped_noop"]
+
+
 class CriticSummary(StrictCamelModel):
     status: Literal[
         "approved",
@@ -1002,6 +1032,15 @@ class CriticSummary(StrictCamelModel):
     document_only: list[str] = Field(default_factory=list, max_length=30)
     notes: str = Field(default="", max_length=1000)
     raw_rows_sent_to_llm: Literal[0] = 0
+    advisor_status: Literal[
+        "applied",
+        "skipped_no_key",
+        "skipped_timeout_fallback",
+        "skipped_error",
+    ] | None = None
+    advisor_note: str | None = Field(default=None, max_length=600)
+    advisor_suggestions: list[AdvisorSuggestion] = Field(default_factory=list, max_length=30)
+    stage_rewinds: list[StageRewindEvent] = Field(default_factory=list, max_length=15)
 
 
 class ComplianceAuditReport(StrictCamelModel):

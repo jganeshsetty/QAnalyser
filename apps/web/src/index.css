@@ -447,10 +447,18 @@ input[type="range"].qa-slider::-moz-range-thumb {
     page-break-inside: avoid;
   }
 
-  table th,
-  table td {
+  table th:not(.print-nowrap),
+  table td:not(.print-nowrap) {
     white-space: normal !important;
     word-break: break-word;
+    overflow: visible !important;
+    text-overflow: clip !important;
+  }
+
+  table th.print-nowrap,
+  table td.print-nowrap {
+    white-space: nowrap !important;
+    word-break: normal !important;
     overflow: visible !important;
     text-overflow: clip !important;
   }

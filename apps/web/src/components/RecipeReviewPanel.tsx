@@ -1,9 +1,15 @@
 import * as React from "react";
-import type { CleaningRecipe, CleaningRule, RecipeSource } from "@qanalysis/contracts";
+import type {
+  AdvisorSuggestion,
+  CleaningRecipe,
+  CleaningRule,
+  RecipeSource,
+  SchemaCompatibility,
+} from "@qanalysis/contracts";
 import { BookOpen, ChevronDown, Lock, ShieldCheck } from "lucide-react";
 import { formatCount } from "../lib/format";
 import { mapOpToLearnTopicId } from "../lib/learningCatalog";
-import { getRuleTargetLabel } from "../lib/roadmapBuilder";
+import { type AdvisorEventInfo, getRuleTargetLabel } from "../lib/roadmapBuilder";
 import { cn } from "../lib/utils";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -24,6 +30,10 @@ export interface RecipeReviewPanelProps {
   approveError: string | null;
   estimatedRows?: number | null;
   inputBytes?: number | null;
+  schemaCompatibility?: SchemaCompatibility | null;
+  advisorStatus?: AdvisorEventInfo["status"];
+  advisorNote?: string | null;
+  advisorSuggestions?: AdvisorSuggestion[];
   onStudyTopic?: (topicId: string) => void;
 }
 
@@ -144,6 +154,10 @@ export function RecipeReviewPanel({
   approveError,
   estimatedRows,
   inputBytes,
+  schemaCompatibility,
+  advisorStatus,
+  advisorNote,
+  advisorSuggestions,
   onStudyTopic,
 }: RecipeReviewPanelProps) {
   const [renamesExpanded, setRenamesExpanded] = React.useState(false);
@@ -235,6 +249,37 @@ export function RecipeReviewPanel({
           className="border-b border-ink bg-ink px-5 py-3 text-sm text-canvas sm:px-6"
         >
           {approveError}
+        </div>
+      )}
+
+      {(advisorStatus || schemaCompatibility === "disjoint_tables") && (
+        <div className="border-b border-border bg-surface-muted/70 px-5 py-3 text-xs sm:px-6 space-y-1.5">
+          {schemaCompatibility === "disjoint_tables" && (
+            <p className="text-ink">
+              <span className="font-mono uppercase text-[10px] mr-2 border border-[var(--border-frame)] px-1.5 py-0.5">
+                Per-Table ZIP Mode
+              </span>
+              Detected multiple independent table schemas — each table will be cleaned separately and exported inside your cleaned ZIP bundle without cross-table NULL padding.
+            </p>
+          )}
+          {advisorStatus === "applied" && (
+            <div className="flex flex-wrap items-center gap-2 text-ink">
+              <Badge variant="accent">Pre-Execution Advisor · 0 Raw Rows</Badge>
+              <span>
+                {advisorNote ||
+                  `AI Advisor reviewed baseline rules (${formatCount(advisorSuggestions?.length ?? 0)} refinement(s)).`}
+              </span>
+            </div>
+          )}
+          {(advisorStatus === "skipped_timeout_fallback" || advisorStatus === "skipped_error") && (
+            <div className="flex flex-wrap items-center gap-2 text-ink-muted">
+              <Badge variant="warning">Advisor Fallback</Badge>
+              <span>
+                {advisorNote ||
+                  "AI Advisor unavailable (rate limited/timeout) — showing deterministic rules."}
+              </span>
+            </div>
+          )}
         </div>
       )}
 
@@ -371,6 +416,11 @@ export function RecipeReviewPanel({
                 <ul className="divide-y divide-border/70">
                   {nonRenameItems.map((rule) => {
                     const target = getRuleTargetLabel(rule);
+                    const advisorAdjusted = (advisorSuggestions ?? []).some(
+                      (s) =>
+                        s.op === rule.op &&
+                        (s.column == null || s.column === ("column" in rule ? rule.column : target)),
+                    );
                     return (
                       <li
                         key={rule.id}
@@ -394,6 +444,9 @@ export function RecipeReviewPanel({
                               <Badge variant={severityVariant(rule.severity)}>
                                 {rule.severity}
                               </Badge>
+                              {advisorAdjusted && (
+                                <Badge variant="accent">AI Advisor adjusted</Badge>
+                              )}
                               {rule.estimatedRowsAffected !== null && (
                                 <span className="text-xs text-ink-muted tabular-nums">
                                   ~{formatCount(rule.estimatedRowsAffected)} rows

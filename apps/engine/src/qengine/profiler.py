@@ -7,7 +7,7 @@ import math
 import re
 from collections import Counter
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 import duckdb
 
@@ -775,6 +775,7 @@ def profile_unified_table(
     presence_map: dict[str, int] | None = None,
     total_files: int = 1,
     drift_event_count: int = 0,
+    stratified_sample_sql: str | None = None,
 ) -> tuple[int, int, int, float, list[ColumnProfile], int, int, int, float]:
     """Profile any DuckDB table/view in bounded 8-column batches (used for Pass 1 before & Pass 5 after)."""
     desc_rows = conn.execute(f"DESCRIBE SELECT * FROM {table_sql}").fetchall()
@@ -792,19 +793,31 @@ def profile_unified_table(
     sample_rows = total_rows
     sample_scale = 1.0
     created_sample = False
+    exact_non_nulls: dict[str, int] = {}
+    col_scale_map: dict[str, float] = {}
 
     if is_sampled:
-        # Bounded deterministic Bernoulli stream sample (~250k rows) prevents wide-table OOM under 256-512MB RAM.
-        pct = min(100.0, (SAMPLE_THRESHOLD_ROWS * 1.15 / max(1, total_rows)) * 100.0)
-        sample_table_sql = "_qprof_sample_250k"
-        conn.execute(
-            f"""
-            CREATE OR REPLACE TEMP TABLE {sample_table_sql} AS
-            SELECT * FROM {table_sql} USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42)
-            LIMIT {SAMPLE_THRESHOLD_ROWS}
-            """
-        )
-        created_sample = True
+        # 1) Single vectorized scan across all columns for exact non-null counts (eliminates 1.0-null sampling illusions).
+        if col_names:
+            count_exprs = ", ".join(f"COUNT({quote_ident_readonly(c)})::BIGINT" for c in col_names)
+            exact_row = conn.execute(f"SELECT {count_exprs} FROM {table_sql}").fetchone()
+            if exact_row is not None:
+                exact_non_nulls = {c: int(exact_row[i] or 0) for i, c in enumerate(col_names)}
+
+        if stratified_sample_sql:
+            sample_table_sql = stratified_sample_sql
+        else:
+            # Bounded deterministic Bernoulli stream sample (~250k rows) prevents wide-table OOM under 256-512MB RAM.
+            pct = min(100.0, (SAMPLE_THRESHOLD_ROWS * 1.15 / max(1, total_rows)) * 100.0)
+            sample_table_sql = "_qprof_sample_250k"
+            conn.execute(
+                f"""
+                CREATE OR REPLACE TEMP TABLE {sample_table_sql} AS
+                SELECT * FROM {table_sql} USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42)
+                LIMIT {SAMPLE_THRESHOLD_ROWS}
+                """
+            )
+            created_sample = True
         sr = conn.execute(f"SELECT COUNT(*)::BIGINT FROM {sample_table_sql}").fetchone()
         sample_rows = int(sr[0] or 0) if sr else 0
         if sample_rows > 0:
@@ -968,10 +981,19 @@ def profile_unified_table(
                 native_type = native_types.get(col, "VARCHAR")
                 is_typed_numeric = native_type in ("BIGINT", "DOUBLE")
                 null_raw = int(stats_row[0] or 0)
-                null_count = int(round(null_raw * sample_scale)) if is_sampled else null_raw
+                sample_non_null = max(0, sample_rows - null_raw)
+                exact_non_null = exact_non_nulls.get(col)
+                if is_sampled and exact_non_null is not None:
+                    null_count = max(0, total_rows - exact_non_null)
+                    col_scale = (exact_non_null / sample_non_null) if sample_non_null > 0 else sample_scale
+                else:
+                    null_count = int(round(null_raw * sample_scale)) if is_sampled else null_raw
+                    col_scale = sample_scale
+                col_scale_map[col] = col_scale
+
                 approx_distinct = int(stats_row[1] or 0)
                 ws_raw = int(stats_row[2] or 0)
-                whitespace_issues = int(round(ws_raw * sample_scale)) if is_sampled else ws_raw
+                whitespace_issues = int(round(ws_raw * col_scale)) if is_sampled else ws_raw
                 distinct_trimmed = int(stats_row[3] or 0)
                 distinct_lower = int(stats_row[4] or 0)
                 distinct_key_coll = int(stats_row[5] or 0)
@@ -991,7 +1013,7 @@ def profile_unified_table(
                 for key_tok, cnt_raw in zip(all_keys_ordered, token_counts_raw):
                     cnt_sample = int(cnt_raw or 0)
                     if cnt_sample > 0:
-                        cnt = int(round(cnt_sample * sample_scale)) if is_sampled else cnt_sample
+                        cnt = int(round(cnt_sample * col_scale)) if is_sampled else cnt_sample
                         canonical = key_tok if key_tok in ("", " ") else _CANONICAL_TOKEN_BY_LOWER[key_tok]
                         disguised_total += cnt
                         disguised_items.append(DisguisedNullCount(token=canonical, count=cnt))  # type: ignore[arg-type]
@@ -1079,10 +1101,11 @@ def profile_unified_table(
                 del bool_hits, date_hits
                 effective_type = suggested_type or col_inferred
 
+                col_scale = col_scale_map.get(col, sample_scale)
                 numeric_stats, histogram_bins = batched_num_stats.get(col, (None, []))
                 if is_sampled and numeric_stats is not None:
                     numeric_stats = numeric_stats.model_copy(
-                        update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * sample_scale))}
+                        update={"iqr_outlier_count": int(round(numeric_stats.iqr_outlier_count * col_scale))}
                     )
 
                 pii_signals = (
@@ -1102,7 +1125,7 @@ def profile_unified_table(
                 if pii_signals:
                     if is_sampled:
                         pii_signals = [
-                            s.model_copy(update={"match_count": int(round(s.match_count * sample_scale))})
+                            s.model_copy(update={"match_count": int(round(s.match_count * col_scale))})
                             for s in pii_signals
                         ]
                     pii_column_count += 1
@@ -1133,7 +1156,7 @@ def profile_unified_table(
                         is_typed_numeric=is_typed_numeric,
                         is_typed_date=is_typed_date,
                     )
-                    domain_invalid_count = int(round(di_raw * sample_scale)) if is_sampled else di_raw
+                    domain_invalid_count = int(round(di_raw * col_scale)) if is_sampled else di_raw
 
                 null_rate = round(min(1.0, null_count / total_rows), 6) if total_rows > 0 else 0.0
                 cardinality_ratio = (
@@ -1588,6 +1611,69 @@ def _stage_file_to_parquet(
             raise
 
 
+def cluster_schema_groups(
+    file_column_sets: list[set[str]],
+    *,
+    jaccard_threshold: float = 0.40,
+) -> list[list[int]]:
+    """Group file indices into compatible table schemas via connected-component header overlap."""
+    n = len(file_column_sets)
+    if n <= 1:
+        return [list(range(n))] if n == 1 else []
+
+    non_empty_indices = [i for i, cols in enumerate(file_column_sets) if cols]
+    empty_indices = [i for i, cols in enumerate(file_column_sets) if not cols]
+    if not non_empty_indices:
+        return [list(range(n))]
+
+    adj: dict[int, set[int]] = {i: set() for i in non_empty_indices}
+    for pos_a, i in enumerate(non_empty_indices):
+        ca = file_column_sets[i]
+        for j in non_empty_indices[pos_a + 1 :]:
+            cb = file_column_sets[j]
+            union_sz = len(ca | cb)
+            if union_sz > 0 and (len(ca & cb) / union_sz) >= jaccard_threshold:
+                adj[i].add(j)
+                adj[j].add(i)
+
+    visited: set[int] = set()
+    groups: list[list[int]] = []
+    for i in non_empty_indices:
+        if i in visited:
+            continue
+        stack = [i]
+        comp: list[int] = []
+        visited.add(i)
+        while stack:
+            cur = stack.pop()
+            comp.append(cur)
+            for nxt in adj[cur]:
+                if nxt not in visited:
+                    visited.add(nxt)
+                    stack.append(nxt)
+        groups.append(sorted(comp))
+
+    if empty_indices and groups:
+        groups[0].extend(empty_indices)
+        groups[0].sort()
+    return groups
+
+
+def classify_schema_compatibility(
+    file_summaries: list[FileSummaryStats],
+    drift_events: list[SchemaDriftEvent],
+) -> Literal["uniform", "minor_drift", "disjoint_tables"]:
+    """Classify multi-file schemas as uniform, minor_drift, or disjoint relational tables."""
+    if len(file_summaries) <= 1:
+        return "uniform"
+    groups = cluster_schema_groups([set(fs.columns) for fs in file_summaries])
+    if len(groups) > 1:
+        return "disjoint_tables"
+    if drift_events:
+        return "minor_drift"
+    return "uniform"
+
+
 def build_unified_raw_view(
     conn: duckdb.DuckDBPyConnection,
     storage: StorageBackend,
@@ -1599,6 +1685,7 @@ def build_unified_raw_view(
     row_group_size: int = 50_000,
     row_group_size_bytes: str = "16MB",
     progress_cb: Callable[[int, str, str], None] | None = None,
+    out_file_selects: list[tuple[str, int, list[str], str]] | None = None,
 ) -> tuple[list[FileSummaryStats], list[SchemaDriftEvent], dict[str, int], dict[str, str]]:
     """Inspect every file (incl. streaming .zip/.gz), strip UTF-8 BOM from headers, compute drift, and union."""
     from pathlib import Path
@@ -1805,14 +1892,24 @@ def build_unified_raw_view(
     preserve_native = {
         col for col, ts in col_raw_types.items() if len(ts) == 1 and next(iter(ts)) != "VARCHAR"
     }
-    for t_view, r_cols, c_cols in per_file_views:
+    for fs_idx, (t_view, r_cols, c_cols) in enumerate(per_file_views):
         projected = ", ".join(
             f"{quote_ident_readonly(raw_c)} AS {quote_ident_readonly(clean_c)}"
             if clean_c in preserve_native
             else f"CAST({quote_ident_readonly(raw_c)} AS VARCHAR) AS {quote_ident_readonly(clean_c)}"
             for raw_c, clean_c in zip(r_cols, c_cols)
         )
-        union_selects.append(f"SELECT {projected} FROM {t_view}")
+        sel_sql = f"SELECT {projected} FROM {t_view}"
+        union_selects.append(sel_sql)
+        if out_file_selects is not None:
+            out_file_selects.append(
+                (
+                    sel_sql,
+                    file_summaries[fs_idx].row_count,
+                    list(c_cols),
+                    file_summaries[fs_idx].relative_path,
+                )
+            )
 
     if not union_selects:
         raise ValueError("No readable columns found across input files")
@@ -1896,6 +1993,7 @@ def run_pass1_profile(
     progress_cb: Callable[[int, str, str], None] | None = None,
 ) -> DatasetFingerprint:
     """Execute full Pass 1 profiling (0 LLM tokens) and return validated metadata-only DatasetFingerprint."""
+    per_file_selects: list[tuple[str, int, list[str], str]] = []
     file_summaries, drift_events, col_presence, dominant_types = build_unified_raw_view(
         conn,
         storage,
@@ -1906,47 +2004,78 @@ def run_pass1_profile(
         row_group_size=row_group_size,
         row_group_size_bytes=row_group_size_bytes,
         progress_cb=progress_cb,
+        out_file_selects=per_file_selects,
     )
 
     if progress_cb:
         progress_cb(55, "profiling", "Computing global statistics, distributions, domain checks, and regex PII signals")
 
-    (
-        total_rows,
-        empty_row_count,
-        exact_dup_count,
-        exact_dup_rate,
-        columns,
-        anomalies_count,
-        pii_column_count,
-        total_pii_matches,
-        quality_score_before,
-    ) = profile_unified_table(
-        conn,
-        "unified_raw",
-        column_types=dominant_types,
-        presence_map=col_presence,
-        total_files=len(files),
-        drift_event_count=len(drift_events),
-    )
+    MIN_PER_FILE_SAMPLE = 200
+    SAMPLE_TARGET_ROWS = 250_000
+    total_union_rows = sum(rc for _, rc, _, _ in per_file_selects)
+    stratified_tbl: str | None = None
+    if total_union_rows > SAMPLE_TARGET_ROWS and len(per_file_selects) > 1:
+        strat_parts: list[str] = []
+        for f_sel, rc, _, _ in per_file_selects:
+            if rc <= 0:
+                continue
+            quota = min(rc, max(MIN_PER_FILE_SAMPLE, int(round(SAMPLE_TARGET_ROWS * (rc / total_union_rows)))))
+            if quota >= rc:
+                strat_parts.append(f"(SELECT * FROM ({f_sel}))")
+            else:
+                pct = min(100.0, (quota * 1.15 / max(1, rc)) * 100.0)
+                strat_parts.append(
+                    f"(SELECT * FROM ({f_sel}) USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42) LIMIT {quota})"
+                )
+        if strat_parts:
+            stratified_tbl = "_qprof_stratified_250k"
+            conn.execute(
+                f"CREATE OR REPLACE TEMP TABLE {stratified_tbl} AS {' UNION ALL BY NAME '.join(strat_parts)}"
+            )
 
-    alg_sample_sql = "unified_raw"
-    created_alg_sample = False
-    if total_rows > 250_000:
-        pct = min(100.0, (250_000 * 1.15 / max(1, total_rows)) * 100.0)
-        alg_sample_sql = "_qinv_sample_250k"
-        conn.execute(
-            f"CREATE OR REPLACE TEMP TABLE {alg_sample_sql} AS "
-            f"SELECT * FROM unified_raw USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42) LIMIT 250000"
-        )
-        created_alg_sample = True
     try:
-        algebraic_invariants = _discover_algebraic_invariants(conn, alg_sample_sql, columns, min(total_rows, 250_000))
-        functional_dependencies = _discover_functional_dependencies(conn, alg_sample_sql, columns, min(total_rows, 250_000))
-    finally:
-        if created_alg_sample:
-            conn.execute(f"DROP TABLE IF EXISTS {alg_sample_sql}")
+        (
+            total_rows,
+            empty_row_count,
+            exact_dup_count,
+            exact_dup_rate,
+            columns,
+            anomalies_count,
+            pii_column_count,
+            total_pii_matches,
+            quality_score_before,
+        ) = profile_unified_table(
+            conn,
+            "unified_raw",
+            column_types=dominant_types,
+            presence_map=col_presence,
+            total_files=len(file_summaries) or len(files),
+            drift_event_count=len(drift_events),
+            stratified_sample_sql=stratified_tbl,
+        )
 
+        alg_sample_sql = stratified_tbl or "unified_raw"
+        created_alg_sample = False
+        if not stratified_tbl and total_rows > 250_000:
+            pct = min(100.0, (250_000 * 1.15 / max(1, total_rows)) * 100.0)
+            alg_sample_sql = "_qinv_sample_250k"
+            conn.execute(
+                f"CREATE OR REPLACE TEMP TABLE {alg_sample_sql} AS "
+                f"SELECT * FROM unified_raw USING SAMPLE {pct:.4f} PERCENT (bernoulli, 42) LIMIT 250000"
+            )
+            created_alg_sample = True
+        try:
+            alg_rows = min(total_rows, 250_000)
+            algebraic_invariants = _discover_algebraic_invariants(conn, alg_sample_sql, columns, alg_rows)
+            functional_dependencies = _discover_functional_dependencies(conn, alg_sample_sql, columns, alg_rows)
+        finally:
+            if created_alg_sample:
+                conn.execute(f"DROP TABLE IF EXISTS {alg_sample_sql}")
+    finally:
+        if stratified_tbl:
+            conn.execute(f"DROP TABLE IF EXISTS {stratified_tbl}")
+
+    schema_compat = classify_schema_compatibility(file_summaries, drift_events)
     total_bytes = sum(f.size_bytes for f in files)
     fp = DatasetFingerprint(
         schema_version="1.0",
@@ -1957,6 +2086,7 @@ def run_pass1_profile(
         total_files=len(file_summaries) or len(files),
         total_bytes=total_bytes,
         is_sampled=(total_rows > 250_000),
+        schema_compatibility=schema_compat,
         empty_row_count=empty_row_count,
         exact_duplicate_row_count=exact_dup_count,
         exact_duplicate_rate=exact_dup_rate,

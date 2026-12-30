@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import time
 import zipfile
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -38,6 +39,7 @@ from qengine.profiler import (
     DATE_PATTERNS,
     TIMESTAMP_PATTERNS,
     build_unified_raw_view,
+    cluster_schema_groups,
     normalized_text_expr,
     profile_unified_table,
     run_pass1_profile,
@@ -867,6 +869,13 @@ def _execute_step(
     raise ValueError(f"Unsupported compiled step kind for rule {rule.id}: {step.kind}")
 
 
+def _sanitize_table_prefix(file_prefix: str | None) -> str:
+    if not file_prefix:
+        return ""
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", file_prefix).strip("_").lower()[:40]
+    return f"{cleaned}_" if cleaned else ""
+
+
 def _write_zstd_parquet(
     conn: duckdb.DuckDBPyConnection,
     table_name: str,
@@ -876,9 +885,11 @@ def _write_zstd_parquet(
     row_group_size: int,
     use_single_thread: bool = True,
     row_group_size_bytes: str = "16MB",
+    file_prefix: str | None = None,
 ) -> list[Path]:
     """Export final table to Zstd-compressed Apache Parquet (single file or sharded)."""
     out_dir.mkdir(parents=True, exist_ok=True)
+    slug = _sanitize_table_prefix(file_prefix)
     if row_count > SHARD_ROW_THRESHOLD:
         shard_dir = out_dir / "parts"
         shard_dir.mkdir(parents=True, exist_ok=True)
@@ -891,13 +902,13 @@ def _write_zstd_parquet(
         paths = sorted(shard_dir.glob("*.parquet"))
         renamed: list[Path] = []
         for idx, p in enumerate(paths):
-            target = out_dir / f"part-{idx:04d}.parquet"
+            target = out_dir / f"{slug}part-{idx:04d}.parquet"
             shutil.move(str(p), str(target))
             renamed.append(target)
         shutil.rmtree(shard_dir, ignore_errors=True)
         return renamed
 
-    target = out_dir / "cleaned.parquet"
+    target = out_dir / f"{slug}cleaned.parquet"
     with single_thread_copy(conn, enabled=use_single_thread):
         conn.execute(
             f"COPY {table_name} TO {quote_sql_literal(target.as_posix())} "
@@ -911,9 +922,12 @@ def _write_cleaned_csv(
     conn: duckdb.DuckDBPyConnection,
     table_name: str,
     out_dir: Path,
+    *,
+    file_prefix: str | None = None,
 ) -> Path:
     out_dir.mkdir(parents=True, exist_ok=True)
-    csv_target = out_dir / "cleaned.csv"
+    slug = _sanitize_table_prefix(file_prefix)
+    csv_target = out_dir / f"{slug}cleaned.csv"
     conn.execute(
         f"COPY {table_name} TO {quote_sql_literal(csv_target.as_posix())} "
         "(FORMAT CSV, HEADER true)"
@@ -929,11 +943,17 @@ def _build_cleaned_bundle_zip(
     csv_path: Path | None,
     report: ComplianceAuditReport,
     report_bytes: bytes,
+    csv_paths: Sequence[Path] | None = None,
 ) -> list[str]:
     """Stream complete cleaned dataset folder into a ZIP file on disk (low RAM)."""
     root_folder = f"{_dataset_slug(dataset_name)}-cleaned"
     included: list[str] = []
     manifest_lines: list[str] = []
+    all_csv_paths = (
+        list(csv_paths)
+        if csv_paths is not None
+        else ([csv_path] if csv_path is not None else [])
+    )
 
     with zipfile.ZipFile(bundle_path, mode="w", allowZip64=True) as zf:
         for p in parquet_paths:
@@ -942,11 +962,12 @@ def _build_cleaned_bundle_zip(
             included.append(arcname)
             manifest_lines.append(f"{sha256_file_streaming(p)}  parquet/{p.name}")
 
-        if csv_path is not None and csv_path.is_file():
-            arcname = f"{root_folder}/csv/{csv_path.name}"
-            zf.write(csv_path, arcname=arcname, compress_type=zipfile.ZIP_DEFLATED)
-            included.append(arcname)
-            manifest_lines.append(f"{sha256_file_streaming(csv_path)}  csv/{csv_path.name}")
+        for cp in all_csv_paths:
+            if cp.is_file():
+                arcname = f"{root_folder}/csv/{cp.name}"
+                zf.write(cp, arcname=arcname, compress_type=zipfile.ZIP_DEFLATED)
+                included.append(arcname)
+                manifest_lines.append(f"{sha256_file_streaming(cp)}  csv/{cp.name}")
 
         report_arc = f"{root_folder}/audit-report.json"
         zf.writestr(report_arc, report_bytes, compress_type=zipfile.ZIP_DEFLATED)
@@ -1740,6 +1761,456 @@ def _verify_quality_gates(
     return gates
 
 
+def _execute_compiled_steps(
+    conn: duckdb.DuckDBPyConnection,
+    plan: CompiledPlan,
+    source_table: str,
+    rows_input: int,
+    *,
+    spill_dir: Path,
+    use_single_thread: bool,
+    row_group_size: int,
+    row_group_size_bytes: str,
+    table_tag: str = "main",
+    progress_cb: ProgressFn | None = None,
+    progress_range: tuple[int, int] = (15, 65),
+) -> tuple[
+    str,
+    int,
+    int,
+    int,
+    list[tuple[CompiledStep, bool]],
+    dict[str, list[str]],
+    dict[str, str],
+    list[AppliedRuleAudit],
+    list[Path],
+]:
+    """Execute all skipped/compiled steps in a CompiledPlan against source_table."""
+    applied_audits: list[AppliedRuleAudit] = []
+    for sk in plan.skipped:
+        applied_audits.append(
+            AppliedRuleAudit(
+                rule_id=sk.rule.id,
+                op=sk.rule.op,
+                column=getattr(sk.rule, "column", None),
+                category=sk.rule.category,
+                rationale=sk.rule.rationale,
+                applied=False,
+                skipped_reason=sk.reason,
+                rows_affected=0,
+            )
+        )
+
+    current_table = source_table
+    prev_spill_pqs: list[Path] = []
+    curr_rows = rows_input
+    rows_deduplicated = 0
+    pii_values_masked = 0
+    executed_steps: list[tuple[CompiledStep, bool]] = []
+    ops_by_col: dict[str, list[str]] = {}
+    renamed_to_orig: dict[str, str] = {}
+    total_steps = len(plan.steps)
+    p_lo, p_hi = progress_range
+
+    idx = 0
+    while idx < total_steps:
+        step = plan.steps[idx]
+        if step.kind in ("recover_functional_dep", "recover_algebraic"):
+            block_start = idx
+            while idx < total_steps and plan.steps[idx].kind in (
+                "recover_functional_dep",
+                "recover_algebraic",
+            ):
+                idx += 1
+            block = plan.steps[block_start:idx]
+            block_affected = {s.rule.id: 0 for s in block}
+            block_applied = {s.rule.id: False for s in block}
+            block_reason: dict[str, str | None] = {s.rule.id: None for s in block}
+            for pass_i in range(3):
+                pass_delta = 0
+                for sub_i, bstep in enumerate(block):
+                    next_table = f"_qstep_{table_tag}_{block_start}_{pass_i}_{sub_i}"
+                    ap, sk_r, aff, next_rows, _, _, new_spills = _execute_step(
+                        conn, bstep, current_table, next_table, curr_rows,
+                        use_single_thread=use_single_thread,
+                        row_group_size=row_group_size,
+                        row_group_size_bytes=row_group_size_bytes,
+                        spill_dir=spill_dir,
+                    )
+                    if ap:
+                        block_applied[bstep.rule.id] = True
+                        block_affected[bstep.rule.id] += aff
+                        pass_delta += aff
+                    elif not block_applied[bstep.rule.id]:
+                        block_reason[bstep.rule.id] = sk_r
+                    if current_table.startswith("_qstep_"):
+                        _drop_temp_relation(conn, current_table)
+                        _unlink_spill_paths(prev_spill_pqs)
+                        prev_spill_pqs = new_spills
+                    current_table = next_table
+                    curr_rows = next_rows
+                if pass_delta == 0:
+                    break
+            for bstep in block:
+                ap_flag = block_applied[bstep.rule.id]
+                executed_steps.append((bstep, ap_flag))
+                if ap_flag and bstep.target_column:
+                    ops_by_col.setdefault(bstep.target_column, []).append(bstep.rule.op)
+                applied_audits.append(
+                    AppliedRuleAudit(
+                        rule_id=bstep.rule.id,
+                        op=bstep.rule.op,
+                        column=bstep.target_column,
+                        category=bstep.rule.category,
+                        rationale=bstep.rule.rationale,
+                        applied=ap_flag,
+                        skipped_reason=None if ap_flag else block_reason[bstep.rule.id],
+                        rows_affected=block_affected[bstep.rule.id],
+                    )
+                )
+            if progress_cb and total_steps > 0:
+                pct = p_lo + int((idx / total_steps) * (p_hi - p_lo))
+                progress_cb(pct, "cleaning", f"Completed deterministic recovery ({len(block)} rule(s))")
+            continue
+
+        if _step_is_fusible(step):
+            fuse_start = idx
+            expr_count = 0
+            while idx < total_steps and _step_is_fusible(plan.steps[idx]):
+                is_rename = plan.steps[idx].kind == "rename_column"
+                if not is_rename and expr_count >= 16:
+                    break
+                if (idx - fuse_start) >= 64:
+                    break
+                if not is_rename:
+                    expr_count += 1
+                idx += 1
+            block = plan.steps[fuse_start:idx]
+            next_table = f"_qstep_{table_tag}_{fuse_start}"
+            new_spill_pq: Path | None = None
+            if len(block) == 1:
+                only = block[0]
+                applied, skipped_reason, affected, next_rows, pii_delta, is_dedup, new_spills = _execute_step(
+                    conn, only, current_table, next_table, curr_rows,
+                    use_single_thread=use_single_thread,
+                    row_group_size=row_group_size,
+                    row_group_size_bytes=row_group_size_bytes,
+                    spill_dir=spill_dir,
+                )
+                block_results = [(only, applied, skipped_reason, affected, pii_delta)]
+                del is_dedup
+            else:
+                next_rows, block_results, new_spill_pq = _fuse_nonblocking_block(
+                    conn, block, current_table, next_table, curr_rows,
+                    spill_dir=spill_dir,
+                    use_single_thread=use_single_thread,
+                    row_group_size=row_group_size,
+                    row_group_size_bytes=row_group_size_bytes,
+                )
+                new_spills = [new_spill_pq] if new_spill_pq is not None else []
+
+            for bstep, applied, skipped_reason, affected, pii_delta in block_results:
+                pii_values_masked += pii_delta
+                executed_steps.append((bstep, applied))
+                if bstep.kind == "rename_column" and applied and bstep.target_column and bstep.new_name:
+                    renamed_to_orig[bstep.new_name] = renamed_to_orig.get(bstep.target_column, bstep.target_column)
+                if applied and bstep.target_column:
+                    track_col = bstep.new_name if bstep.kind == "rename_column" and bstep.new_name else bstep.target_column
+                    ops_by_col.setdefault(track_col, []).append(bstep.rule.op)
+                applied_audits.append(
+                    AppliedRuleAudit(
+                        rule_id=bstep.rule.id,
+                        op=bstep.rule.op,
+                        column=bstep.target_column,
+                        category=bstep.rule.category,
+                        rationale=bstep.rule.rationale,
+                        applied=applied,
+                        skipped_reason=skipped_reason,
+                        rows_affected=affected,
+                    )
+                )
+            if current_table.startswith("_qstep_"):
+                _drop_temp_relation(conn, current_table)
+                _unlink_spill_paths(prev_spill_pqs)
+            current_table = next_table
+            prev_spill_pqs = new_spills
+            curr_rows = next_rows
+            if progress_cb and total_steps > 0:
+                pct = p_lo + int((idx / total_steps) * (p_hi - p_lo))
+                progress_cb(pct, "cleaning", f"Fused {len(block)} rule(s) in single streaming pass")
+            continue
+
+        if _step_is_flag_or_batch_impute(step):
+            imp_start = idx
+            seen_imp_cols: set[str] = set()
+            while idx < total_steps and _step_is_flag_or_batch_impute(plan.steps[idx]):
+                cand = plan.steps[idx]
+                if _step_is_batch_scalar_impute(cand):
+                    col_name = cand.target_column
+                    assert col_name is not None
+                    if col_name in seen_imp_cols:
+                        break
+                    seen_imp_cols.add(col_name)
+                if (idx - imp_start) >= 48:
+                    break
+                idx += 1
+            block = plan.steps[imp_start:idx]
+            next_table = f"_qstep_{table_tag}_{imp_start}"
+            next_rows, block_results, new_spill_pq = _fuse_global_numeric_imputes(
+                conn, block, current_table, next_table, curr_rows,
+                spill_dir=spill_dir,
+                use_single_thread=use_single_thread,
+                row_group_size=row_group_size,
+                row_group_size_bytes=row_group_size_bytes,
+            )
+            for bstep, applied, skipped_reason, affected, pii_delta in block_results:
+                pii_values_masked += pii_delta
+                executed_steps.append((bstep, applied))
+                if applied and bstep.target_column:
+                    ops_by_col.setdefault(bstep.target_column, []).append(bstep.rule.op)
+                applied_audits.append(
+                    AppliedRuleAudit(
+                        rule_id=bstep.rule.id,
+                        op=bstep.rule.op,
+                        column=bstep.target_column,
+                        category=bstep.rule.category,
+                        rationale=bstep.rule.rationale,
+                        applied=applied,
+                        skipped_reason=skipped_reason,
+                        rows_affected=affected,
+                    )
+                )
+            has_writes = any(_step_is_batch_scalar_impute(s) and ok for (s, ok, _, _, _) in block_results)
+            if has_writes:
+                if current_table.startswith("_qstep_"):
+                    _drop_temp_relation(conn, current_table)
+                    _unlink_spill_paths(prev_spill_pqs)
+                current_table = next_table
+                prev_spill_pqs = [new_spill_pq] if new_spill_pq is not None else []
+            curr_rows = next_rows
+            if progress_cb and total_steps > 0:
+                pct = p_lo + int((idx / total_steps) * (p_hi - p_lo))
+                msg = (
+                    f"Batched {len(block)} flag/imputation rule(s) in 1 pass"
+                    if has_writes
+                    else f"Flagged outliers across {len(block)} column(s) (zero-copy)"
+                )
+                progress_cb(pct, "cleaning", msg)
+            continue
+
+        next_table = f"_qstep_{table_tag}_{idx}"
+        applied, skipped_reason, affected, next_rows, pii_delta, is_dedup, new_spills = _execute_step(
+            conn, step, current_table, next_table, curr_rows,
+            use_single_thread=use_single_thread,
+            row_group_size=row_group_size,
+            row_group_size_bytes=row_group_size_bytes,
+            spill_dir=spill_dir,
+        )
+        if is_dedup and applied:
+            rows_deduplicated += affected
+        pii_values_masked += pii_delta
+        executed_steps.append((step, applied))
+
+        if step.kind == "rename_column" and applied and step.target_column and step.new_name:
+            renamed_to_orig[step.new_name] = renamed_to_orig.get(step.target_column, step.target_column)
+        if applied and step.target_column:
+            track_col = step.new_name if step.kind == "rename_column" and step.new_name else step.target_column
+            ops_by_col.setdefault(track_col, []).append(step.rule.op)
+
+        applied_audits.append(
+            AppliedRuleAudit(
+                rule_id=step.rule.id,
+                op=step.rule.op,
+                column=step.target_column,
+                category=step.rule.category,
+                rationale=step.rule.rationale,
+                applied=applied,
+                skipped_reason=skipped_reason,
+                rows_affected=affected,
+            )
+        )
+
+        if current_table.startswith("_qstep_"):
+            _drop_temp_relation(conn, current_table)
+            _unlink_spill_paths(prev_spill_pqs)
+        current_table = next_table
+        prev_spill_pqs = new_spills
+        curr_rows = next_rows
+        idx += 1
+
+        if progress_cb and total_steps > 0:
+            pct = p_lo + int((idx / total_steps) * (p_hi - p_lo))
+            progress_cb(
+                pct,
+                "cleaning",
+                f"Applied rule {idx}/{total_steps}: {step.rule.op}"
+                + (f" on {step.target_column}" if step.target_column else ""),
+            )
+
+    if current_table == source_table:
+        final_copy = f"_qfinal_{table_tag}"
+        conn.execute(f"CREATE OR REPLACE TEMP TABLE {final_copy} AS SELECT * FROM {source_table}")
+        current_table = final_copy
+
+    return (
+        current_table,
+        curr_rows,
+        rows_deduplicated,
+        pii_values_masked,
+        executed_steps,
+        ops_by_col,
+        renamed_to_orig,
+        applied_audits,
+        prev_spill_pqs,
+    )
+
+
+def _filter_recipe_for_table_columns(
+    recipe: CleaningRecipe,
+    table_cols: Sequence[str],
+) -> CleaningRecipe:
+    """Slice a unified recipe down to rules valid for one disjoint table's schema."""
+    known = set(table_cols)
+    kept: list = []
+    for rule in recipe.rules:
+        op = rule.op
+        if op in {"drop_empty_rows", "drop_exact_duplicates"}:
+            kept.append(rule)
+        elif op == "rename_column":
+            if rule.column in known:
+                kept.append(rule)
+                if rule.enabled:
+                    known.add(rule.new_name)
+        elif op == "recover_functional_dep":
+            if rule.determinant in known and rule.dependent in known:
+                kept.append(rule)
+        elif op == "recover_algebraic":
+            if rule.col_a in known and rule.col_b in known and rule.col_c in known:
+                kept.append(rule)
+        elif op == "deduplicate_by_keys":
+            if all(k in known for k in rule.keys) and (not rule.order_by or rule.order_by in known):
+                kept.append(rule)
+        elif op == "impute_missing":
+            if rule.column in known and (not rule.group_by or rule.group_by in known):
+                kept.append(rule)
+        elif hasattr(rule, "column"):
+            if rule.column in known:
+                kept.append(rule)
+    return recipe.model_copy(update={"rules": kept})
+
+
+def _safe_table_slug(raw_path: str, used: set[str], fallback_idx: int) -> str:
+    stem = Path(raw_path).stem or f"table_{fallback_idx + 1}"
+    base = re.sub(r"[^a-zA-Z0-9_-]+", "_", stem).strip("_").lower()[:36] or f"table_{fallback_idx + 1}"
+    slug = base
+    n = 2
+    while slug in used:
+        slug = f"{base[:32]}_{n}"
+        n += 1
+    used.add(slug)
+    return slug
+
+
+def _aggregate_disjoint_table_gates(
+    per_table_gates: list[tuple[str, list[QualityGateResult]]],
+    *,
+    total_rows_in: int,
+    total_rows_out: int,
+    weighted_q_after: float,
+    q_before: float,
+) -> list[QualityGateResult]:
+    """Combine per-table quality gate checks into one non-redundant report gate list."""
+    by_name: dict[str, list[tuple[str, QualityGateResult]]] = {}
+    order: list[str] = []
+    for slug, g_list in per_table_gates:
+        for g in g_list:
+            if g.gate_name not in by_name:
+                order.append(g.gate_name)
+                by_name[g.gate_name] = []
+            by_name[g.gate_name].append((slug, g))
+
+    merged: list[QualityGateResult] = []
+    for gname in order:
+        items = by_name[gname]
+        fails = [(s, g) for s, g in items if not g.passed]
+        if fails:
+            first_s, first_g = fails[0]
+            detail_msg = "; ".join(f"{s}: {g.detail}" for s, g in fails[:3])
+            merged.append(
+                QualityGateResult(
+                    gate_name=gname,
+                    passed=False,
+                    before_value=first_g.before_value[:80],
+                    after_value=f"{len(fails)}/{len(items)} table(s) failed"[:80],
+                    detail=detail_msg[:240],
+                )
+            )
+            continue
+
+        if gname == "row_retention_sanity":
+            merged.append(
+                QualityGateResult(
+                    gate_name=gname,
+                    passed=True,
+                    before_value=f"{total_rows_in:,} rows"[:80],
+                    after_value=f"{total_rows_out:,} rows"[:80],
+                    detail=f"Cleanly retained rows across all {len(per_table_gates)} disjoint tables."[:240],
+                )
+            )
+        elif gname == "schema_and_zstd_parquet":
+            merged.append(
+                QualityGateResult(
+                    gate_name=gname,
+                    passed=True,
+                    before_value=f"{len(per_table_gates)} raw tables"[:80],
+                    after_value=f"{len(per_table_gates)} Zstd Parquet tables"[:80],
+                    detail="All per-table Zstd Parquet exports read back cleanly with matching row counts."[:240],
+                )
+            )
+        elif gname == "unresolved_null_documentation":
+            notes = [f"{s}: {g.after_value}" for s, g in items if g.after_value != "0 unresolved nulls"]
+            merged.append(
+                QualityGateResult(
+                    gate_name=gname,
+                    passed=True,
+                    before_value="null audit",
+                    after_value=(", ".join(notes)[:80] if notes else "0 unresolved nulls"),
+                    detail=(
+                        f"Per-table unresolved NULLs preserved without fabrication across {len(notes)} table(s)."
+                        if notes
+                        else "All tables complete with zero unresolved NULL values."
+                    )[:240],
+                )
+            )
+        elif gname == "quality_score_delta":
+            improved = weighted_q_after >= q_before
+            merged.append(
+                QualityGateResult(
+                    gate_name=gname,
+                    passed=improved,
+                    before_value=f"{q_before:.1f}/100"[:80],
+                    after_value=f"{weighted_q_after:.1f}/100"[:80],
+                    detail=(
+                        "Weighted quality score maintained or improved across all tables."
+                        if improved
+                        else "Weighted quality score decreased across tables; review rules."
+                    )[:240],
+                )
+            )
+        else:
+            rep = items[0][1]
+            merged.append(
+                QualityGateResult(
+                    gate_name=gname,
+                    passed=True,
+                    before_value=rep.before_value[:80],
+                    after_value=rep.after_value[:80],
+                    detail=rep.detail[:240],
+                )
+            )
+    return merged
+
+
 def run_execute_job(
     settings: EngineSettings,
     storage: StorageBackend,
@@ -1774,6 +2245,7 @@ def run_execute_job(
             if progress_cb:
                 progress_cb(5, "cleaning", "Ingesting multi-file dataset into unified DuckDB view")
 
+            file_selects: list[tuple[str, int, list[str], str]] = []
             if fingerprint is None:
                 fingerprint = run_pass1_profile(
                     conn,
@@ -1786,6 +2258,18 @@ def run_execute_job(
                     row_group_size=settings.duckdb_row_group_size,
                     row_group_size_bytes=settings.duckdb_row_group_size_bytes,
                 )
+                if fingerprint.schema_compatibility == "disjoint_tables":
+                    build_unified_raw_view(
+                        conn,
+                        storage,
+                        files,
+                        view_name="unified_raw",
+                        temp_dir=session.temp_dir,
+                        single_thread=settings.single_thread_copy,
+                        row_group_size=settings.duckdb_row_group_size,
+                        row_group_size_bytes=settings.duckdb_row_group_size_bytes,
+                        out_file_selects=file_selects,
+                    )
             else:
                 build_unified_raw_view(
                     conn,
@@ -1796,6 +2280,7 @@ def run_execute_job(
                     single_thread=settings.single_thread_copy,
                     row_group_size=settings.duckdb_row_group_size,
                     row_group_size_bytes=settings.duckdb_row_group_size_bytes,
+                    out_file_selects=file_selects,
                 )
 
             use_single_thread = settings.single_thread_copy
@@ -1810,415 +2295,423 @@ def run_execute_job(
             effective_pii_salt = settings.pii_hash_salt_secret or secrets.token_hex(32)
 
             plan = compile_recipe(validated_recipe, initial_cols, pii_salt=effective_pii_salt)
+            schema_groups = (
+                cluster_schema_groups([set(cols) for _sql, _cnt, cols, _rel in file_selects])
+                if file_selects
+                else []
+            )
+            disjoint_mode = (
+                fingerprint.schema_compatibility == "disjoint_tables" and len(schema_groups) > 1
+            )
 
+            parquet_local_dir = local_output_dir if local_output_dir is not None else (work_dir / "parquet")
+            csv_dir = local_output_dir if local_output_dir is not None else (work_dir / "csv")
+            pending_uploads: list[tuple[Path, str, str]] = []
+            defer_upload = (
+                local_output_dir is None
+                and post_duckdb_critic_fn is not None
+            )
+
+            parquet_paths: list[Path] = []
+            csv_paths: list[Path] = []
+            csv_path: Path | None = None
+            csv_artifact: CsvArtifactFile | None = None
+            output_artifacts: list[OutputArtifactFile] = []
             applied_audits: list[AppliedRuleAudit] = []
-            for sk in plan.skipped:
-                applied_audits.append(
-                    AppliedRuleAudit(
-                        rule_id=sk.rule.id,
-                        op=sk.rule.op,
-                        column=getattr(sk.rule, "column", None),
-                        category=sk.rule.category,
-                        rationale=sk.rule.rationale,
-                        applied=False,
-                        skipped_reason=sk.reason,
-                        rows_affected=0,
-                    )
-                )
-
-            current_table = "unified_raw"
-            prev_spill_pqs: list[Path] = []
-            curr_rows = rows_input
+            column_diffs: list[ColumnDiffSummary] = []
+            quality_gates: list[QualityGateResult] = []
+            curr_rows = 0
             rows_deduplicated = 0
             pii_values_masked = 0
-            executed_steps: list[tuple[CompiledStep, bool]] = []
-            ops_by_col: dict[str, list[str]] = {}
-            renamed_to_orig: dict[str, str] = {}
-            total_steps = len(plan.steps)
+            bytes_output_parquet = 0
+            quality_score_after = fingerprint.quality_score_before
 
-            idx = 0
-            while idx < total_steps:
-                step = plan.steps[idx]
-                if step.kind in ("recover_functional_dep", "recover_algebraic"):
-                    block_start = idx
-                    while idx < total_steps and plan.steps[idx].kind in (
-                        "recover_functional_dep",
-                        "recover_algebraic",
-                    ):
-                        idx += 1
-                    block = plan.steps[block_start:idx]
-                    block_affected = {s.rule.id: 0 for s in block}
-                    block_applied = {s.rule.id: False for s in block}
-                    block_reason: dict[str, str | None] = {s.rule.id: None for s in block}
-                    for pass_i in range(3):
-                        pass_delta = 0
-                        for sub_i, bstep in enumerate(block):
-                            next_table = f"_qstep_{block_start}_{pass_i}_{sub_i}"
-                            ap, sk_r, aff, next_rows, _, _, new_spills = _execute_step(
-                                conn, bstep, current_table, next_table, curr_rows,
-                                use_single_thread=use_single_thread,
-                                row_group_size=rg_size,
-                                row_group_size_bytes=rg_bytes,
-                                spill_dir=session.temp_dir,
-                            )
-                            if ap:
-                                block_applied[bstep.rule.id] = True
-                                block_affected[bstep.rule.id] += aff
-                                pass_delta += aff
-                            elif not block_applied[bstep.rule.id]:
-                                block_reason[bstep.rule.id] = sk_r
-                            if current_table.startswith("_qstep_"):
-                                _drop_temp_relation(conn, current_table)
-                                _unlink_spill_paths(prev_spill_pqs)
-                                prev_spill_pqs = new_spills
-                            current_table = next_table
-                            curr_rows = next_rows
-                        if pass_delta == 0:
-                            break
-                    for bstep in block:
-                        ap_flag = block_applied[bstep.rule.id]
-                        executed_steps.append((bstep, ap_flag))
-                        if ap_flag and bstep.target_column:
-                            ops_by_col.setdefault(bstep.target_column, []).append(bstep.rule.op)
-                        applied_audits.append(
-                            AppliedRuleAudit(
-                                rule_id=bstep.rule.id,
-                                op=bstep.rule.op,
-                                column=bstep.target_column,
-                                category=bstep.rule.category,
-                                rationale=bstep.rule.rationale,
-                                applied=ap_flag,
-                                skipped_reason=None if ap_flag else block_reason[bstep.rule.id],
-                                rows_affected=block_affected[bstep.rule.id],
-                            )
-                        )
-                    if progress_cb and total_steps > 0:
-                        pct = 15 + int((idx / total_steps) * 50)
-                        progress_cb(pct, "cleaning", f"Completed deterministic recovery ({len(block)} rule(s))")
-                    continue
+            if disjoint_mode:
+                if progress_cb:
+                    progress_cb(
+                        12,
+                        "cleaning",
+                        f"Detected {len(schema_groups)} disjoint table schemas — cleaning each table separately for clean per-table ZIP export",
+                    )
+                used_slugs: set[str] = set()
+                seen_audit_ids: set[str] = set()
+                before_by_name = {c.name: c for c in fingerprint.columns}
+                col_group_freq: dict[str, int] = {}
+                for grp_indices in schema_groups:
+                    grp_col_union: set[str] = set()
+                    for fi in grp_indices:
+                        grp_col_union.update(file_selects[fi][2])
+                    for c in grp_col_union:
+                        col_group_freq[c] = col_group_freq.get(c, 0) + 1
 
-                if _step_is_fusible(step):
-                    # Fuse consecutive non-blocking rules (renames are free; cap non-rename transforms at 16).
-                    fuse_start = idx
-                    expr_count = 0
-                    while idx < total_steps and _step_is_fusible(plan.steps[idx]):
-                        is_rename = plan.steps[idx].kind == "rename_column"
-                        if not is_rename and expr_count >= 16:
-                            break
-                        if (idx - fuse_start) >= 64:
-                            break
-                        if not is_rename:
-                            expr_count += 1
-                        idx += 1
-                    block = plan.steps[fuse_start:idx]
-                    next_table = f"_qstep_{fuse_start}"
-                    new_spill_pq: Path | None = None
-                    if len(block) == 1:
-                        only = block[0]
-                        applied, skipped_reason, affected, next_rows, pii_delta, is_dedup, new_spills = _execute_step(
-                            conn, only, current_table, next_table, curr_rows,
-                            use_single_thread=use_single_thread,
-                            row_group_size=rg_size,
-                            row_group_size_bytes=rg_bytes,
-                            spill_dir=session.temp_dir,
-                        )
-                        block_results = [(only, applied, skipped_reason, affected, pii_delta)]
-                        del is_dedup
-                    else:
-                        next_rows, block_results, new_spill_pq = _fuse_nonblocking_block(
-                            conn, block, current_table, next_table, curr_rows,
-                            spill_dir=session.temp_dir,
-                            use_single_thread=use_single_thread,
-                            row_group_size=rg_size,
-                            row_group_size_bytes=rg_bytes,
-                        )
-                        new_spills = [new_spill_pq] if new_spill_pq is not None else []
+                per_table_gates: list[tuple[str, list[QualityGateResult]]] = []
+                weighted_q_sum = 0.0
+                weighted_q_den = 0
+                raw_csv_bytes_acc = 0
 
-                    for bstep, applied, skipped_reason, affected, pii_delta in block_results:
-                        pii_values_masked += pii_delta
-                        executed_steps.append((bstep, applied))
-                        if bstep.kind == "rename_column" and applied and bstep.target_column and bstep.new_name:
-                            renamed_to_orig[bstep.new_name] = renamed_to_orig.get(bstep.target_column, bstep.target_column)
-                        if applied and bstep.target_column:
-                            track_col = bstep.new_name if bstep.kind == "rename_column" and bstep.new_name else bstep.target_column
-                            ops_by_col.setdefault(track_col, []).append(bstep.rule.op)
-                        applied_audits.append(
-                            AppliedRuleAudit(
-                                rule_id=bstep.rule.id,
-                                op=bstep.rule.op,
-                                column=bstep.target_column,
-                                category=bstep.rule.category,
-                                rationale=bstep.rule.rationale,
-                                applied=applied,
-                                skipped_reason=skipped_reason,
-                                rows_affected=affected,
-                            )
-                        )
-                    if current_table.startswith("_qstep_"):
-                        _drop_temp_relation(conn, current_table)
-                        _unlink_spill_paths(prev_spill_pqs)
-                    current_table = next_table
-                    prev_spill_pqs = new_spills
-                    curr_rows = next_rows
-                    if progress_cb and total_steps > 0:
-                        pct = 15 + int((idx / total_steps) * 50)
-                        progress_cb(pct, "cleaning", f"Fused {len(block)} rule(s) in single streaming pass")
-                    continue
+                for grp_idx, grp_indices in enumerate(schema_groups):
+                    slug = _safe_table_slug(file_selects[grp_indices[0]][3], used_slugs, grp_idx)
+                    grp_view = f"_qgrp_raw_{grp_idx}"
+                    grp_union_sql = " UNION ALL BY NAME ".join(
+                        file_selects[fi][0] for fi in grp_indices
+                    )
+                    conn.execute(f"CREATE OR REPLACE TEMP VIEW {grp_view} AS {grp_union_sql}")
+                    grp_cols = _table_columns(conn, grp_view)
+                    grp_rows_in = _table_count(conn, grp_view)
+                    grp_recipe = _filter_recipe_for_table_columns(validated_recipe, grp_cols)
+                    grp_plan = compile_recipe(grp_recipe, grp_cols, pii_salt=effective_pii_salt)
 
-                if _step_is_flag_or_batch_impute(step):
-                    imp_start = idx
-                    seen_imp_cols: set[str] = set()
-                    while idx < total_steps and _step_is_flag_or_batch_impute(plan.steps[idx]):
-                        cand = plan.steps[idx]
-                        if _step_is_batch_scalar_impute(cand):
-                            col_name = cand.target_column
-                            assert col_name is not None
-                            if col_name in seen_imp_cols:
-                                break
-                            seen_imp_cols.add(col_name)
-                        if (idx - imp_start) >= 48:
-                            break
-                        idx += 1
-                    block = plan.steps[imp_start:idx]
-                    next_table = f"_qstep_{imp_start}"
-                    next_rows, block_results, new_spill_pq = _fuse_global_numeric_imputes(
-                        conn, block, current_table, next_table, curr_rows,
+                    p_start = 15 + int((grp_idx / len(schema_groups)) * 55)
+                    p_end = 15 + int(((grp_idx + 1) / len(schema_groups)) * 55)
+                    (
+                        grp_final_tbl,
+                        grp_rows_out,
+                        grp_dedup,
+                        grp_pii,
+                        grp_exec_steps,
+                        grp_ops_by_col,
+                        grp_renamed,
+                        grp_audits,
+                        grp_spill_pqs,
+                    ) = _execute_compiled_steps(
+                        conn,
+                        grp_plan,
+                        grp_view,
+                        grp_rows_in,
                         spill_dir=session.temp_dir,
                         use_single_thread=use_single_thread,
                         row_group_size=rg_size,
                         row_group_size_bytes=rg_bytes,
+                        table_tag=f"t{grp_idx}",
+                        progress_cb=progress_cb,
+                        progress_range=(p_start, p_end),
                     )
-                    for bstep, applied, skipped_reason, affected, pii_delta in block_results:
-                        pii_values_masked += pii_delta
-                        executed_steps.append((bstep, applied))
-                        if applied and bstep.target_column:
-                            ops_by_col.setdefault(bstep.target_column, []).append(bstep.rule.op)
+                    curr_rows += grp_rows_out
+                    rows_deduplicated += grp_dedup
+                    pii_values_masked += grp_pii
+
+                    for a in grp_audits:
+                        scoped_id = a.rule_id if a.rule_id not in seen_audit_ids else f"{slug}:{a.rule_id}"
+                        seen_audit_ids.add(scoped_id)
+                        scoped_col = (
+                            f"{slug}.{a.column}"
+                            if (a.column and col_group_freq.get(a.column, 0) > 1)
+                            else a.column
+                        )
                         applied_audits.append(
-                            AppliedRuleAudit(
-                                rule_id=bstep.rule.id,
-                                op=bstep.rule.op,
-                                column=bstep.target_column,
-                                category=bstep.rule.category,
-                                rationale=bstep.rule.rationale,
-                                applied=applied,
-                                skipped_reason=skipped_reason,
-                                rows_affected=affected,
+                            a.model_copy(update={"rule_id": scoped_id, "column": scoped_col})
+                        )
+
+                    grp_pqs = _write_zstd_parquet(
+                        conn,
+                        grp_final_tbl,
+                        parquet_local_dir,
+                        row_count=grp_rows_out,
+                        row_group_size=rg_size,
+                        use_single_thread=use_single_thread,
+                        row_group_size_bytes=rg_bytes,
+                        file_prefix=slug,
+                    )
+                    parquet_paths.extend(grp_pqs)
+                    grp_zstd_ok = True
+                    grp_readback = 0
+                    for p in grp_pqs:
+                        sz = p.stat().st_size
+                        bytes_output_parquet += sz
+                        file_sha = sha256_file_streaming(p)
+                        rc_row = conn.execute(
+                            f"SELECT COUNT(*)::BIGINT FROM read_parquet({quote_sql_literal(p.as_posix())})"
+                        ).fetchone()
+                        f_rows = int(rc_row[0] or 0) if rc_row else 0
+                        grp_readback += f_rows
+                        if grp_rows_out > 0:
+                            comps = conn.execute(
+                                f"SELECT DISTINCT upper(compression) FROM parquet_metadata({quote_sql_literal(p.as_posix())})"
+                            ).fetchall()
+                            if comps and not all("ZSTD" in str(r[0]) for r in comps):
+                                grp_zstd_ok = False
+                        obj_key = sanitize_object_key(f"{out_prefix}/{p.name}")
+                        if local_output_dir is None:
+                            if defer_upload:
+                                pending_uploads.append((p, obj_key, "application/vnd.apache.parquet"))
+                            else:
+                                storage.put_file(p, obj_key, "application/vnd.apache.parquet")
+                        output_artifacts.append(
+                            OutputArtifactFile(
+                                object_key=obj_key,
+                                file_name=p.name,
+                                size_bytes=sz,
+                                row_count=f_rows,
+                                sha256=file_sha,
+                                compression="zstd",
                             )
                         )
-                    has_writes = any(_step_is_batch_scalar_impute(s) and ok for (s, ok, _, _, _) in block_results)
-                    if has_writes:
-                        if current_table.startswith("_qstep_"):
-                            _drop_temp_relation(conn, current_table)
-                            _unlink_spill_paths(prev_spill_pqs)
-                        current_table = next_table
-                        prev_spill_pqs = [new_spill_pq] if new_spill_pq is not None else []
-                    curr_rows = next_rows
-                    if progress_cb and total_steps > 0:
-                        pct = 15 + int((idx / total_steps) * 50)
-                        msg = (
-                            f"Batched {len(block)} flag/imputation rule(s) in 1 pass"
-                            if has_writes
-                            else f"Flagged outliers across {len(block)} column(s) (zero-copy)"
-                        )
-                        progress_cb(pct, "cleaning", msg)
-                    continue
 
-                next_table = f"_qstep_{idx}"
-                applied, skipped_reason, affected, next_rows, pii_delta, is_dedup, new_spills = _execute_step(
-                    conn, step, current_table, next_table, curr_rows,
+                    grp_csv_path: Path | None = None
+                    if (
+                        curr_rows <= MAX_CSV_EXPORT_ROWS
+                        and bytes_output_parquet <= MAX_CSV_PARQUET_BYTES
+                    ):
+                        grp_csv_path = _write_cleaned_csv(
+                            conn,
+                            grp_final_tbl,
+                            csv_dir,
+                            file_prefix=slug,
+                        )
+                        csv_paths.append(grp_csv_path)
+                        c_sz = grp_csv_path.stat().st_size
+                        raw_csv_bytes_acc += c_sz
+                        c_sha = sha256_file_streaming(grp_csv_path)
+                        c_key = sanitize_object_key(f"{out_prefix}/{grp_csv_path.name}")
+                        if local_output_dir is None:
+                            if defer_upload:
+                                pending_uploads.append((grp_csv_path, c_key, "text/csv; charset=utf-8"))
+                            else:
+                                storage.put_file(grp_csv_path, c_key, "text/csv; charset=utf-8")
+                        if csv_artifact is None:
+                            csv_path = grp_csv_path
+                            csv_artifact = CsvArtifactFile(
+                                object_key=c_key,
+                                file_name=grp_csv_path.name,
+                                size_bytes=c_sz,
+                                row_count=grp_rows_out,
+                                sha256=c_sha,
+                            )
+
+                    _, _, _, _, grp_after_profiles, _, _, _, grp_q_after = profile_unified_table(
+                        conn,
+                        grp_final_tbl,
+                        column_types={},
+                        presence_map=None,
+                        total_files=len(grp_indices),
+                        drift_event_count=0,
+                    )
+                    weighted_q_sum += grp_q_after * max(1, grp_rows_out)
+                    weighted_q_den += max(1, grp_rows_out)
+
+                    for ap in grp_after_profiles:
+                        if len(column_diffs) >= 256:
+                            break
+                        orig_name = grp_renamed.get(ap.name, ap.name)
+                        bp = before_by_name.get(orig_name)
+                        diff_col = (
+                            f"{slug}.{ap.name}"
+                            if col_group_freq.get(orig_name, 0) > 1 or col_group_freq.get(ap.name, 0) > 1
+                            else ap.name
+                        )
+                        column_diffs.append(
+                            ColumnDiffSummary(
+                                column=diff_col[:128],
+                                type_before=bp.inferred_type if bp else "NEW",
+                                type_after=ap.inferred_type,
+                                nulls_before=bp.null_count if bp else 0,
+                                nulls_after=ap.null_count,
+                                disguised_nulls_before=bp.disguised_null_count if bp else 0,
+                                disguised_nulls_after=ap.disguised_null_count,
+                                outliers_before=bp.numeric_stats.iqr_outlier_count if (bp and bp.numeric_stats) else 0,
+                                outliers_after=ap.numeric_stats.iqr_outlier_count if ap.numeric_stats else 0,
+                                operations=grp_ops_by_col.get(ap.name, [])[:20],
+                            )
+                        )
+
+                    grp_key_dedup = sum(
+                        a.rows_affected
+                        for a in grp_audits
+                        if a.applied and a.op == "deduplicate_by_keys"
+                    )
+                    grp_gates = _verify_quality_gates(
+                        conn,
+                        final_table=grp_final_tbl,
+                        parquet_paths=grp_pqs,
+                        csv_path=grp_csv_path,
+                        bundle_path=None,
+                        rows_input=grp_rows_in,
+                        rows_output=grp_rows_out,
+                        expected_columns=grp_plan.final_columns,
+                        applied_steps=grp_exec_steps,
+                        fingerprint_before=fingerprint,
+                        quality_score_after=grp_q_after,
+                        preverified_parquet=(grp_zstd_ok, grp_readback, True),
+                        use_single_thread=use_single_thread,
+                        key_dedup_removed=grp_key_dedup,
+                    )
+                    per_table_gates.append((slug, grp_gates))
+
+                    _drop_temp_relation(conn, grp_final_tbl)
+                    _unlink_spill_paths(grp_spill_pqs)
+                    conn.execute(f"DROP VIEW IF EXISTS {grp_view}")
+
+                quality_score_after = round(
+                    weighted_q_sum / max(1, weighted_q_den),
+                    1,
+                )
+                quality_gates = _aggregate_disjoint_table_gates(
+                    per_table_gates,
+                    total_rows_in=rows_input,
+                    total_rows_out=curr_rows,
+                    weighted_q_after=quality_score_after,
+                    q_before=fingerprint.quality_score_before,
+                )
+                stream_delete_shards = False
+            else:
+                (
+                    current_table,
+                    curr_rows,
+                    rows_deduplicated,
+                    pii_values_masked,
+                    executed_steps,
+                    ops_by_col,
+                    renamed_to_orig,
+                    applied_audits,
+                    _main_spill_pqs,
+                ) = _execute_compiled_steps(
+                    conn,
+                    plan,
+                    "unified_raw",
+                    rows_input,
+                    spill_dir=session.temp_dir,
                     use_single_thread=use_single_thread,
                     row_group_size=rg_size,
                     row_group_size_bytes=rg_bytes,
-                    spill_dir=session.temp_dir,
-                )
-                if is_dedup and applied:
-                    rows_deduplicated += affected
-                pii_values_masked += pii_delta
-                executed_steps.append((step, applied))
-
-                if step.kind == "rename_column" and applied and step.target_column and step.new_name:
-                    renamed_to_orig[step.new_name] = renamed_to_orig.get(step.target_column, step.target_column)
-                if applied and step.target_column:
-                    track_col = step.new_name if step.kind == "rename_column" and step.new_name else step.target_column
-                    ops_by_col.setdefault(track_col, []).append(step.rule.op)
-
-                applied_audits.append(
-                    AppliedRuleAudit(
-                        rule_id=step.rule.id,
-                        op=step.rule.op,
-                        column=step.target_column,
-                        category=step.rule.category,
-                        rationale=step.rule.rationale,
-                        applied=applied,
-                        skipped_reason=skipped_reason,
-                        rows_affected=affected,
-                    )
+                    table_tag="main",
+                    progress_cb=progress_cb,
                 )
 
-                if current_table.startswith("_qstep_"):
-                    _drop_temp_relation(conn, current_table)
-                    _unlink_spill_paths(prev_spill_pqs)
-                current_table = next_table
-                prev_spill_pqs = new_spills
-                curr_rows = next_rows
-                idx += 1
+                if progress_cb:
+                    progress_cb(70, "verifying", "Writing Zstd Parquet, cleaned CSV, and folder bundle")
 
-                if progress_cb and total_steps > 0:
-                    pct = 15 + int((idx / total_steps) * 50)
-                    progress_cb(
-                        pct,
-                        "cleaning",
-                        f"Applied rule {idx}/{total_steps}: {step.rule.op}"
-                        + (f" on {step.target_column}" if step.target_column else ""),
-                    )
-
-            if current_table == "unified_raw":
-                conn.execute("CREATE OR REPLACE TEMP TABLE _qfinal AS SELECT * FROM unified_raw")
-                current_table = "_qfinal"
-
-            if progress_cb:
-                progress_cb(70, "verifying", "Writing Zstd Parquet, cleaned CSV, and folder bundle")
-
-            parquet_local_dir = local_output_dir if local_output_dir is not None else (work_dir / "parquet")
-            parquet_paths = _write_zstd_parquet(
-                conn,
-                current_table,
-                parquet_local_dir,
-                row_count=curr_rows,
-                row_group_size=rg_size,
-                use_single_thread=use_single_thread,
-                row_group_size_bytes=rg_bytes,
-            )
-
-            output_artifacts: list[OutputArtifactFile] = []
-            bytes_output_parquet = 0
-            shards_zstd_ok = True
-            shards_readback_rows = 0
-            stream_delete_shards = (local_output_dir is None) and (
-                sum(p.stat().st_size for p in parquet_paths) > MAX_BUNDLE_INPUT_BYTES
-            )
-            defer_upload = (
-                local_output_dir is None
-                and post_duckdb_critic_fn is not None
-                and not stream_delete_shards
-            )
-            pending_uploads: list[tuple[Path, str, str]] = []
-            for p in parquet_paths:
-                size_bytes = p.stat().st_size
-                bytes_output_parquet += size_bytes
-                file_sha = sha256_file_streaming(p)
-                rc_row = conn.execute(
-                    f"SELECT COUNT(*)::BIGINT FROM read_parquet({quote_sql_literal(p.as_posix())})"
-                ).fetchone()
-                file_rows = int(rc_row[0] or 0) if rc_row else 0
-                shards_readback_rows += file_rows
-                if curr_rows > 0:
-                    comps = conn.execute(
-                        f"SELECT DISTINCT upper(compression) FROM parquet_metadata({quote_sql_literal(p.as_posix())})"
-                    ).fetchall()
-                    if comps and not all("ZSTD" in str(r[0]) for r in comps):
-                        shards_zstd_ok = False
-                obj_key = sanitize_object_key(f"{out_prefix}/{p.name}")
-                if local_output_dir is None:
-                    if defer_upload:
-                        pending_uploads.append((p, obj_key, "application/vnd.apache.parquet"))
-                    else:
-                        storage.put_file(p, obj_key, "application/vnd.apache.parquet")
-                        if stream_delete_shards:
-                            # Reclaim local EBS immediately after each shard hits S3 so peak disk <= 1 shard.
-                            p.unlink(missing_ok=True)
-                output_artifacts.append(
-                    OutputArtifactFile(
-                        object_key=obj_key,
-                        file_name=p.name,
-                        size_bytes=size_bytes,
-                        row_count=file_rows,
-                        sha256=file_sha,
-                        compression="zstd",
-                    )
-                )
-
-            # Optional cleaned.csv export for direct Excel/Sheets inspection.
-            csv_path: Path | None = None
-            csv_artifact: CsvArtifactFile | None = None
-            if curr_rows <= MAX_CSV_EXPORT_ROWS and bytes_output_parquet <= MAX_CSV_PARQUET_BYTES:
-                csv_dir = local_output_dir if local_output_dir is not None else (work_dir / "csv")
-                csv_path = _write_cleaned_csv(conn, current_table, csv_dir)
-                csv_size = csv_path.stat().st_size
-                csv_sha = sha256_file_streaming(csv_path)
-                csv_key = sanitize_object_key(f"{out_prefix}/{csv_path.name}")
-                if local_output_dir is None:
-                    if defer_upload:
-                        pending_uploads.append((csv_path, csv_key, "text/csv; charset=utf-8"))
-                    else:
-                        storage.put_file(csv_path, csv_key, "text/csv; charset=utf-8")
-                csv_artifact = CsvArtifactFile(
-                    object_key=csv_key,
-                    file_name=csv_path.name,
-                    size_bytes=csv_size,
+                parquet_paths = _write_zstd_parquet(
+                    conn,
+                    current_table,
+                    parquet_local_dir,
                     row_count=curr_rows,
-                    sha256=csv_sha,
+                    row_group_size=rg_size,
+                    use_single_thread=use_single_thread,
+                    row_group_size_bytes=rg_bytes,
                 )
 
-            if progress_cb:
-                progress_cb(82, "verifying", "Re-profiling cleaned output and running quality gates")
-
-            _, _, _, _, after_profiles, _, _, _, quality_score_after = profile_unified_table(
-                conn,
-                current_table,
-                column_types={},
-                presence_map=None,
-                total_files=1,
-                drift_event_count=0,
-            )
-
-            before_by_name = {c.name: c for c in fingerprint.columns}
-            column_diffs: list[ColumnDiffSummary] = []
-            for ap in after_profiles[:256]:
-                orig_name = renamed_to_orig.get(ap.name, ap.name)
-                bp = before_by_name.get(orig_name)
-                column_diffs.append(
-                    ColumnDiffSummary(
-                        column=ap.name,
-                        type_before=bp.inferred_type if bp else "NEW",
-                        type_after=ap.inferred_type,
-                        nulls_before=bp.null_count if bp else 0,
-                        nulls_after=ap.null_count,
-                        disguised_nulls_before=bp.disguised_null_count if bp else 0,
-                        disguised_nulls_after=ap.disguised_null_count,
-                        outliers_before=bp.numeric_stats.iqr_outlier_count if (bp and bp.numeric_stats) else 0,
-                        outliers_after=ap.numeric_stats.iqr_outlier_count if ap.numeric_stats else 0,
-                        operations=ops_by_col.get(ap.name, [])[:20],
+                shards_zstd_ok = True
+                shards_readback_rows = 0
+                stream_delete_shards = (local_output_dir is None) and (
+                    sum(p.stat().st_size for p in parquet_paths) > MAX_BUNDLE_INPUT_BYTES
+                )
+                defer_upload_main = (
+                    local_output_dir is None
+                    and post_duckdb_critic_fn is not None
+                    and not stream_delete_shards
+                )
+                for p in parquet_paths:
+                    size_bytes = p.stat().st_size
+                    bytes_output_parquet += size_bytes
+                    file_sha = sha256_file_streaming(p)
+                    rc_row = conn.execute(
+                        f"SELECT COUNT(*)::BIGINT FROM read_parquet({quote_sql_literal(p.as_posix())})"
+                    ).fetchone()
+                    file_rows = int(rc_row[0] or 0) if rc_row else 0
+                    shards_readback_rows += file_rows
+                    if curr_rows > 0:
+                        comps = conn.execute(
+                            f"SELECT DISTINCT upper(compression) FROM parquet_metadata({quote_sql_literal(p.as_posix())})"
+                        ).fetchall()
+                        if comps and not all("ZSTD" in str(r[0]) for r in comps):
+                            shards_zstd_ok = False
+                    obj_key = sanitize_object_key(f"{out_prefix}/{p.name}")
+                    if local_output_dir is None:
+                        if defer_upload_main:
+                            pending_uploads.append((p, obj_key, "application/vnd.apache.parquet"))
+                        else:
+                            storage.put_file(p, obj_key, "application/vnd.apache.parquet")
+                            if stream_delete_shards:
+                                p.unlink(missing_ok=True)
+                    output_artifacts.append(
+                        OutputArtifactFile(
+                            object_key=obj_key,
+                            file_name=p.name,
+                            size_bytes=size_bytes,
+                            row_count=file_rows,
+                            sha256=file_sha,
+                            compression="zstd",
+                        )
                     )
+
+                if curr_rows <= MAX_CSV_EXPORT_ROWS and bytes_output_parquet <= MAX_CSV_PARQUET_BYTES:
+                    csv_path = _write_cleaned_csv(conn, current_table, csv_dir)
+                    csv_paths = [csv_path]
+                    csv_size = csv_path.stat().st_size
+                    csv_sha = sha256_file_streaming(csv_path)
+                    csv_key = sanitize_object_key(f"{out_prefix}/{csv_path.name}")
+                    if local_output_dir is None:
+                        if defer_upload_main:
+                            pending_uploads.append((csv_path, csv_key, "text/csv; charset=utf-8"))
+                        else:
+                            storage.put_file(csv_path, csv_key, "text/csv; charset=utf-8")
+                    csv_artifact = CsvArtifactFile(
+                        object_key=csv_key,
+                        file_name=csv_path.name,
+                        size_bytes=csv_size,
+                        row_count=curr_rows,
+                        sha256=csv_sha,
+                    )
+
+                if progress_cb:
+                    progress_cb(82, "verifying", "Re-profiling cleaned output and running quality gates")
+
+                _, _, _, _, after_profiles, _, _, _, quality_score_after = profile_unified_table(
+                    conn,
+                    current_table,
+                    column_types={},
+                    presence_map=None,
+                    total_files=1,
+                    drift_event_count=0,
+                )
+
+                before_by_name = {c.name: c for c in fingerprint.columns}
+                for ap in after_profiles[:256]:
+                    orig_name = renamed_to_orig.get(ap.name, ap.name)
+                    bp = before_by_name.get(orig_name)
+                    column_diffs.append(
+                        ColumnDiffSummary(
+                            column=ap.name,
+                            type_before=bp.inferred_type if bp else "NEW",
+                            type_after=ap.inferred_type,
+                            nulls_before=bp.null_count if bp else 0,
+                            nulls_after=ap.null_count,
+                            disguised_nulls_before=bp.disguised_null_count if bp else 0,
+                            disguised_nulls_after=ap.disguised_null_count,
+                            outliers_before=bp.numeric_stats.iqr_outlier_count if (bp and bp.numeric_stats) else 0,
+                            outliers_after=ap.numeric_stats.iqr_outlier_count if ap.numeric_stats else 0,
+                            operations=ops_by_col.get(ap.name, [])[:20],
+                        )
+                    )
+
+                key_dedup_removed = sum(
+                    a.rows_affected
+                    for a in applied_audits
+                    if a.applied and a.op == "deduplicate_by_keys"
+                )
+                quality_gates = _verify_quality_gates(
+                    conn,
+                    final_table=current_table,
+                    parquet_paths=parquet_paths,
+                    csv_path=csv_path,
+                    bundle_path=None,
+                    rows_input=rows_input,
+                    rows_output=curr_rows,
+                    expected_columns=plan.final_columns,
+                    applied_steps=executed_steps,
+                    fingerprint_before=fingerprint,
+                    quality_score_after=quality_score_after,
+                    preverified_parquet=(shards_zstd_ok, shards_readback_rows, True),
+                    use_single_thread=use_single_thread,
+                    key_dedup_removed=key_dedup_removed,
                 )
 
             # Check ZIP bundle eligibility before building final audit report.
-            total_bundle_in = bytes_output_parquet + (csv_path.stat().st_size if csv_path else 0)
+            total_bundle_in = bytes_output_parquet + sum(cp.stat().st_size for cp in csv_paths if cp.is_file())
             will_bundle = total_bundle_in <= MAX_BUNDLE_INPUT_BYTES
             bundle_path_candidate = (
                 (local_output_dir if local_output_dir is not None else work_dir)
                 / f"{_dataset_slug(dataset_name)}-cleaned.zip"
-            )
-            key_dedup_removed = sum(
-                a.rows_affected
-                for a in applied_audits
-                if a.applied and a.op == "deduplicate_by_keys"
-            )
-            quality_gates = _verify_quality_gates(
-                conn,
-                final_table=current_table,
-                parquet_paths=parquet_paths,
-                csv_path=csv_path,
-                bundle_path=None,
-                rows_input=rows_input,
-                rows_output=curr_rows,
-                expected_columns=plan.final_columns,
-                applied_steps=executed_steps,
-                fingerprint_before=fingerprint,
-                quality_score_after=quality_score_after,
-                preverified_parquet=(shards_zstd_ok, shards_readback_rows, True),
-                use_single_thread=use_single_thread,
-                key_dedup_removed=key_dedup_removed,
             )
 
             duckdb_version = duckdb.__version__
@@ -2298,6 +2791,7 @@ def run_execute_job(
                 dataset_name=dataset_name,
                 parquet_paths=parquet_paths,
                 csv_path=csv_path,
+                csv_paths=csv_paths,
                 report=report,
                 report_bytes=pre_bundle_bytes,
             )
