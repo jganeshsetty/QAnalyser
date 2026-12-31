@@ -2,7 +2,7 @@
   "name": "qanalysis",
   "private": true,
   "version": "1.0.0",
-  "description": "Privacy-first, AWS-cloud, explainable data profiling and cleaning platform",
+  "description": "Privacy-first cloud data profiling and cleaning SaaS powered by DuckDB",
   "workspaces": [
     "packages/contracts",
     "apps/web"

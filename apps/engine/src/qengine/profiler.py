@@ -1370,14 +1370,14 @@ def _discover_algebraic_invariants(
     if len(num_cols) < 3:
         return []
 
-    # Materialize clean numeric projections once for fast batched triple scanning (max 10k rows for O(1s) discovery).
+    # Materialize clean numeric projections using a reservoir sample for unbiased fast scanning.
     aliases = {col: f"__n{i}" for i, col in enumerate(num_cols)}
     proj = ", ".join(
         f"{safe_double_expr(quote_ident_readonly(col))} AS {aliases[col]}"
         for col in num_cols
     )
-    limit_sql = " LIMIT 20000" if total_rows > 20_000 else ""
-    conn.execute(f"CREATE OR REPLACE TEMP TABLE _qalg_probe AS SELECT {proj} FROM {table_sql}{limit_sql}")
+    sample_sql = " USING SAMPLE 20000 ROWS (reservoir, 42)" if total_rows > 20_000 else ""
+    conn.execute(f"CREATE OR REPLACE TEMP TABLE _qalg_probe AS SELECT {proj} FROM {table_sql}{sample_sql}")
     found: list[AlgebraicInvariant] = []
     try:
         for ci, col_c in enumerate(num_cols):
@@ -1396,7 +1396,7 @@ def _discover_algebraic_invariants(
                     for op in ("multiply", "add"):
                         pred = f"({aa} * {ab})" if op == "multiply" else f"({aa} + {ab})"
                         triv_expr = (
-                            f"(abs({aa} - 1.0) <= 1e-6 OR abs({ab} - 1.0) <= 1e-6)"
+                            f"(abs({aa}) <= 1e-6 OR abs({ab}) <= 1e-6 OR abs({ac}) <= 1e-6 OR abs({aa} - 1.0) <= 1e-6 OR abs({ab} - 1.0) <= 1e-6)"
                             if op == "multiply"
                             else f"(abs({aa}) <= 1e-6 OR abs({ab}) <= 1e-6)"
                         )
@@ -1429,18 +1429,21 @@ def _discover_algebraic_invariants(
             for idx_m, (op, col_a, col_b) in enumerate(meta_list):
                 base = idx_m * 6
                 complete, matches, trivial, rec_a, rec_b, rec_c = (int(row[base + k] or 0) for k in range(6))
-                if complete < 10 or (trivial / complete) > 0.90:
+                if complete < 10 or (complete - trivial) < 5 or (trivial / complete) > 0.90:
                     continue
                 rate = matches / complete
                 if rate >= 0.98:
-                    # Re-check exact recoverable counts on full table_sql when candidate invariant hits >= 98%.
+                    # Confirm both exact recoverable counts AND full-table match rate on table_sql.
                     qa, qb, qc = quote_ident_readonly(col_a), quote_ident_readonly(col_b), quote_ident_readonly(col_c)
                     ea, eb, ec = safe_double_expr(qa), safe_double_expr(qb), safe_double_expr(qc)
+                    full_pred = f"({ea} * {eb})" if op == "multiply" else f"({ea} + {eb})"
                     ra_e = f"({ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({eb}) > 1e-9)" if op == "multiply" else f"({ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL)"
                     rb_e = f"({eb} IS NULL AND {ea} IS NOT NULL AND {ec} IS NOT NULL AND abs({ea}) > 1e-9)" if op == "multiply" else f"({eb} IS NULL AND {ea} IS NOT NULL AND {ec} IS NOT NULL)"
                     rc_full = conn.execute(
                         f"""
                         SELECT
+                            COUNT(*) FILTER (WHERE {ea} IS NOT NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL)::BIGINT,
+                            COUNT(*) FILTER (WHERE {ea} IS NOT NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({full_pred} - {ec}) <= GREATEST(1e-4, abs({full_pred}) * 1e-4))::BIGINT,
                             COUNT(*) FILTER (WHERE {ra_e})::BIGINT,
                             COUNT(*) FILTER (WHERE {rb_e})::BIGINT,
                             COUNT(*) FILTER (WHERE {ec} IS NULL AND {ea} IS NOT NULL AND {eb} IS NOT NULL)::BIGINT
@@ -1448,7 +1451,11 @@ def _discover_algebraic_invariants(
                         """
                     ).fetchone()
                     if rc_full:
-                        rec_a, rec_b, rec_c = (int(rc_full[0] or 0), int(rc_full[1] or 0), int(rc_full[2] or 0))
+                        f_comp, f_match, rec_a, rec_b, rec_c = (int(rc_full[k] or 0) for k in range(5))
+                        if f_comp < 10 or (f_match / f_comp) < 0.98:
+                            continue
+                        complete = f_comp
+                        rate = f_match / f_comp
                     found.append(
                         AlgebraicInvariant(
                             op=op,  # type: ignore[arg-type]
@@ -1602,13 +1609,17 @@ def _stage_file_to_parquet(
     try:
         with single_thread_copy(conn, enabled=single_thread):
             conn.execute(f"COPY (SELECT * FROM {reader}) TO {quote_sql_literal(staged_pq.as_posix())} {opts}")
-    except duckdb.Error as stage_err:
-        if "parallel=false" in str(stage_err).lower() or "quoted new lines" in str(stage_err).lower():
-            np_reader = reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
+    except duckdb.Error:
+        np_reader = reader.replace("auto_detect=true)", "auto_detect=true, parallel=false)")
+        try:
             with single_thread_copy(conn, enabled=single_thread):
                 conn.execute(f"COPY (SELECT * FROM {np_reader}) TO {quote_sql_literal(staged_pq.as_posix())} {opts}")
-        else:
-            raise
+        except duckdb.Error:
+            if file_format not in ("csv", "tsv", "gz"):
+                raise
+            permissive_reader = np_reader.replace("ignore_errors=false", "ignore_errors=true")
+            with single_thread_copy(conn, enabled=single_thread):
+                conn.execute(f"COPY (SELECT * FROM {permissive_reader}) TO {quote_sql_literal(staged_pq.as_posix())} {opts}")
 
 
 def cluster_schema_groups(
@@ -1797,16 +1808,34 @@ def build_unified_raw_view(
                     uri = mat.as_posix()
                     effective_format = "csv"
             elif isinstance(storage, S3StorageBackend) and effective_format in ("csv", "tsv", "gz"):
-                # Stage S3 CSV/TSV/GZ once to compressed local Zstd Parquet so Pass 1/Pass 5 avoid repeated S3 scans.
+                # Stage S3 CSV/TSV/GZ once to compressed local Zstd Parquet; fall back via robust sanitizer on non-UTF8.
                 norm_dir.mkdir(parents=True, exist_ok=True)
                 staged_pq = norm_dir / f"staged_{f_idx}.parquet"
-                _stage_file_to_parquet(
-                    conn, uri, effective_format, staged_pq,
-                    source_name=f.relative_path,
-                    single_thread=single_thread,
-                    row_group_size=row_group_size,
-                    row_group_size_bytes=row_group_size_bytes,
-                )
+                try:
+                    _stage_file_to_parquet(
+                        conn, uri, effective_format, staged_pq,
+                        source_name=f.relative_path,
+                        single_thread=single_thread,
+                        row_group_size=row_group_size,
+                        row_group_size_bytes=row_group_size_bytes,
+                    )
+                except duckdb.Error:
+                    if effective_format not in ("csv", "tsv"):
+                        raise
+                    dl_csv = norm_dir / f"s3_fallback_{f_idx}.{effective_format}"
+                    storage._client.download_file(storage.bucket, f.object_key, str(dl_csv))
+                    try:
+                        mat = materialize_robust_tabular_csv(dl_csv, effective_format, norm_dir)
+                        src_csv = mat if mat is not None else dl_csv
+                        _stage_file_to_parquet(
+                            conn, src_csv.as_posix(), "csv", staged_pq,
+                            source_name=f.relative_path,
+                            single_thread=single_thread,
+                            row_group_size=row_group_size,
+                            row_group_size_bytes=row_group_size_bytes,
+                        )
+                    finally:
+                        dl_csv.unlink(missing_ok=True)
                 uri = staged_pq.as_posix()
                 effective_format = "parquet"
             expanded_items.append((f, uri, effective_format))
@@ -1840,8 +1869,18 @@ def build_unified_raw_view(
 
         desc = conn.execute(f"DESCRIBE SELECT * FROM {temp_view}").fetchall()
         raw_cols = [str(r[0]) for r in desc]
-        # Strip invisible UTF-8 BOM from column headers only; keep raw text intact for Phase 2 rename_column.
-        clean_cols = [c.replace("\ufeff", "").strip() or f"col_{ci + 1}" for ci, c in enumerate(raw_cols)]
+        # Strip invisible UTF-8 BOM from column headers & disambiguate any whitespace/BOM collisions cleanly.
+        clean_cols: list[str] = []
+        used_clean: set[str] = set()
+        for ci, c in enumerate(raw_cols):
+            base_c = c.replace("\ufeff", "").strip() or f"col_{ci + 1}"
+            cand_c = base_c
+            sfx = 2
+            while cand_c in used_clean:
+                cand_c = f"{base_c}_{sfx}"
+                sfx += 1
+            used_clean.add(cand_c)
+            clean_cols.append(cand_c)
         row_cnt = int(row_cnt_res[0] or 0) if row_cnt_res else 0
 
         if effective_format in ("csv", "tsv", "gz"):
@@ -1851,8 +1890,9 @@ def build_unified_raw_view(
                 )
                 typed_desc = conn.execute(f"DESCRIBE SELECT * FROM {typed_reader}").fetchall()
                 file_types = {
-                    str(r[0]).replace("\ufeff", "").strip() or f"col_{ci + 1}": _normalize_duckdb_type(str(r[1]))
+                    clean_cols[ci]: _normalize_duckdb_type(str(r[1]))
                     for ci, r in enumerate(typed_desc)
+                    if ci < len(clean_cols)
                 }
             except duckdb.Error:
                 file_types = {c: "VARCHAR" for c in clean_cols}

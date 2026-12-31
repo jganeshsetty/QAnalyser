@@ -289,6 +289,7 @@ def _apply_precompile_critic_patches(
 
     dropped_cols: set[str] = set()
     rename_map: dict[str, str] = {}
+    planned_types: dict[str, str] = {}
     for r in rules:
         if not r.enabled:
             continue
@@ -298,6 +299,8 @@ def _apply_precompile_critic_patches(
                 dropped_cols.add(rename_map[r.column])
         elif r.op == "rename_column":
             rename_map[r.column] = r.new_name
+        elif r.op == "cast_type":
+            planned_types[r.column] = str(r.target_type).upper()
 
     existing_ids = {r.id for r in rules}
     added_rules: list[CleaningRule] = []
@@ -317,6 +320,9 @@ def _apply_precompile_critic_patches(
             continue
 
         col_name = str(raw_rule.get("column") or "")
+        # Normalize pre-rename raw column names onto post-rename column names when inserting late rules.
+        if col_name and col_name in rename_map:
+            col_name = rename_map[col_name]
         if (
             col_name and (col_name.strip().lower(), str(op)) in locked_col_ops
         ) or (not col_name and str(op) in locked_global_ops):
@@ -343,8 +349,16 @@ def _apply_precompile_critic_patches(
 
         if op == "impute_missing":
             strategy = raw_rule.get("strategy")
-            fill_val = str(raw_rule.get("constantValue") or raw_rule.get("constant_value") or "").lower()
+            fill_raw = raw_rule.get("constantValue") if "constantValue" in raw_rule else raw_rule.get("constant_value")
+            fill_val = str(fill_raw or "").lower()
             is_sig = _is_signal_column(col_name)
+            col_dtype = planned_types.get(col_name, "VARCHAR")
+            if strategy == "constant" and col_dtype in ("BIGINT", "DOUBLE", "DATE", "TIMESTAMP"):
+                if not isinstance(fill_raw, (int, float)) or isinstance(fill_raw, bool):
+                    rejected_patches.append(
+                        f"Type guard blocked non-numeric constant fill {fill_raw!r} on typed {col_dtype} column {col_name!r}"
+                    )
+                    continue
             if col_null >= 0.5 and not (is_sig and strategy == "constant" and fill_val in {"none", "unknown", "false", "0"}):
                 rejected_patches.append(
                     f"No-fabrication policy blocked imputation on high-null column {col_name!r} ({col_null:.0%} null)"
@@ -357,6 +371,8 @@ def _apply_precompile_critic_patches(
                 continue
 
         candidate_dict = dict(raw_rule)
+        if col_name and "column" in candidate_dict:
+            candidate_dict["column"] = col_name
         candidate_dict.pop("ruleId", None)
         candidate_dict.pop("rule_id", None)
         candidate_dict.pop("impact", None)

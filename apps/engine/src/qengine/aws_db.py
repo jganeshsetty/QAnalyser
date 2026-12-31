@@ -752,6 +752,43 @@ class SqliteJobStore:
             )
             self._conn.commit()
 
+    def fail_interrupted_active_jobs(self) -> int:
+        """Mark interrupted local/EC2 worker jobs as failed on server restart so polling never hangs."""
+        now = utc_now_iso()
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT j.id FROM jobs j
+                WHERE j.status IN ('profiling', 'planning', 'cleaning', 'verifying')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM job_events e
+                      WHERE e.job_id = j.id AND e.message LIKE '%AWS Batch Spot%'
+                  )
+                """
+            ).fetchall()
+            if not rows:
+                return 0
+            msg = "Engine container restarted while this job was running; please upload and run again."
+            for r in rows:
+                jid = str(r["id"])
+                self._conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status = 'failed', error_code = 'SERVER_RESTARTED', error_message = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (msg, now, jid),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO job_events (job_id, stage, level, message, created_at)
+                    VALUES (?, 'failed', 'error', ?, ?)
+                    """,
+                    (jid, msg, now),
+                )
+            self._conn.commit()
+            return len(rows)
+
     def list_expired_jobs(self, now_iso: str, limit: int = 50) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute(

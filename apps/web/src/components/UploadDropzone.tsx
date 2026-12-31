@@ -157,14 +157,15 @@ export function UploadDropzone({
       <div className="space-y-6">
         <div className="max-w-2xl space-y-2">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="accent">Best for CSV &amp; Excel (.xlsx)</Badge>
-            <Badge variant="neutral">&gt; 90% Verified Cleaning Accuracy</Badge>
+            <Badge variant="accent">Cloud Data Cleaning SaaS</Badge>
+            <Badge variant="neutral">Best for CSV &amp; Excel (.xlsx)</Badge>
+            <Badge variant="neutral">&gt; 90% Verified Accuracy</Badge>
           </div>
           <h1 className="text-2xl sm:text-3xl font-medium tracking-[-0.025em] text-ink">
             Profile and clean datasets in the cloud
           </h1>
           <p className="text-base text-ink-muted leading-relaxed">
-            Upload your <strong className="font-medium text-ink">CSV file</strong> directly or compress your dataset or multi-file folder into a{" "}
+            QAnalysis is a zero-setup data cleaning SaaS. Upload your <strong className="font-medium text-ink">CSV file</strong> directly or compress your dataset or multi-file folder into a{" "}
             <strong className="font-medium text-ink">ZIP archive (.zip)</strong> under 1 GB for 3×–5× faster upload and automatic per-table cleaning. Raw rows never reach an LLM.
           </p>
         </div>

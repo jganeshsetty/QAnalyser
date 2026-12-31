@@ -167,7 +167,7 @@ export function FaqAndFooterSection({
             <div className="col-span-2 md:col-span-1 space-y-3">
               <BrandMark height={30} />
               <p className="max-w-xs text-xs leading-relaxed text-ink-muted">
-                Private, automated data cleaning with &gt; 90% verified accuracy — best for CSV, Excel (.xlsx), and ZIP datasets under 1 GB.
+                Privacy-first cloud data cleaning SaaS with &gt; 90% verified accuracy — best for CSV, Excel (.xlsx), and ZIP datasets under 1 GB.
               </p>
             </div>
 

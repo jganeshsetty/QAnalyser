@@ -1,5 +1,5 @@
 import * as React from "react";
-import { History, Menu, Moon, Sun } from "lucide-react";
+import { Code2, History, Menu, Moon, Sun } from "lucide-react";
 import type { ThemePreference } from "../lib/theme";
 import type { HealthResponse } from "../lib/api";
 import { Button } from "./ui/button";
@@ -182,6 +182,16 @@ export function Layout({
 
             {isLanding ? (
               <>
+                <a
+                  href="https://github.com/jganeshsetty/QAnalyser"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label="QAnalysis GitHub Repository"
+                  className="hidden xl:inline-flex min-h-9 items-center gap-1.5 border border-border bg-surface px-2.5 text-xs text-ink-muted transition-colors hover:border-ink hover:text-ink"
+                >
+                  <Code2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>GitHub</span>
+                </a>
                 <Button
                   variant="outline"
                   size="sm"

@@ -36,10 +36,10 @@ export function HeroSection({
             className="glass-surface glass-card-hover group inline-flex max-w-full flex-wrap sm:flex-nowrap items-center gap-2 px-2.5 py-1.5"
           >
             <span className="shrink-0 bg-ink px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase tracking-[0.1em] text-canvas">
-              FREE
+              SAAS · FREE
             </span>
             <span className="text-[11px] sm:text-xs text-ink leading-snug">
-              Clean messy spreadsheets &amp; folders — no account needed
+              Cloud data cleaning SaaS — no account needed
             </span>
             <ArrowRight
               className="hidden sm:block h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform duration-150 group-hover:translate-x-1 group-hover:text-ink"
@@ -54,7 +54,7 @@ export function HeroSection({
           </h1>
 
           <p className="max-w-xl text-[14px] sm:text-[16px] lg:text-[17px] leading-[1.6] font-normal text-ink-muted">
-            Best for cleaning CSV and Excel (.xlsx) datasets with &gt; 90% verified cleaning accuracy. Compress your dataset as a ZIP archive or upload CSV files directly (under 1 GB) — QAnalysis fixes blanks, error text, dates, duplicates, and private details cleanly.
+            QAnalysis is a privacy-first cloud SaaS platform best for cleaning CSV and Excel (.xlsx) datasets with &gt; 90% verified accuracy. Compress your dataset as a ZIP archive or upload CSV files directly (under 1 GB) — it fixes blanks, error text, dates, duplicates, and private details cleanly.
           </p>
 
           <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-3 pt-1">

@@ -470,13 +470,15 @@ export function buildSimpleFourStageSummary(job: JobSummary): {
   statusSentence: string;
 } {
   const s = job.status;
+  const expiredAfterComplete =
+    s === "expired" && (job.qualityScoreAfter !== null || job.rowsOutput !== null);
   const uploadState: RoadmapNodeState =
     s === "created" || s === "uploading"
       ? "active"
       : s === "failed" && job.uploadedFiles < job.totalFiles
         ? "failed"
         : s === "cancelled" || s === "expired"
-          ? job.uploadedFiles >= job.totalFiles
+          ? job.uploadedFiles >= job.totalFiles || expiredAfterComplete
             ? "done"
             : "pending"
           : "done";
@@ -488,7 +490,8 @@ export function buildSimpleFourStageSummary(job: JobSummary): {
           s === "awaiting_review" ||
           s === "cleaning" ||
           s === "verifying" ||
-          s === "completed"
+          s === "completed" ||
+          expiredAfterComplete
         ? "done"
         : s === "failed" && uploadState === "done" && job.stageProgress < 30
           ? "failed"
@@ -499,14 +502,14 @@ export function buildSimpleFourStageSummary(job: JobSummary): {
       ? "paused"
       : s === "planning" || s === "cleaning"
         ? "active"
-        : s === "verifying" || s === "completed"
+        : s === "verifying" || s === "completed" || expiredAfterComplete
           ? "done"
           : s === "failed" && checkState === "done" && job.stageProgress < 90
             ? "failed"
             : "pending";
 
   const readyState: RoadmapNodeState =
-    s === "completed"
+    s === "completed" || expiredAfterComplete
       ? "done"
       : s === "verifying"
         ? "active"
@@ -568,7 +571,10 @@ export function buildCleaningRoadmap(params: {
 }): RoadmapNode[] {
   const { job, events, fingerprint, rules, audit } = params;
   const stageIdx = stageIndexForStatus(job.status);
-  const isDone = job.status === "completed";
+  const expiredWithResults =
+    job.status === "expired" &&
+    (audit !== null || job.qualityScoreAfter !== null || job.rowsOutput !== null);
+  const isDone = job.status === "completed" || expiredWithResults;
   const isFailed = job.status === "failed";
 
   const nodeState = (idx: number): RoadmapNodeState => {

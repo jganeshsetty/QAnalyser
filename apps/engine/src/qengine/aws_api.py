@@ -369,6 +369,9 @@ def create_aws_app(settings: EngineSettings | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        interrupted = await asyncio.to_thread(store.fail_interrupted_active_jobs)
+        if interrupted:
+            logger.warning("Startup sweep marked %d interrupted active job(s) as failed.", interrupted)
         boot_removed = await asyncio.to_thread(purge_stale_spill_artifacts, cfg.duckdb_temp_dir)
         if boot_removed:
             logger.info("Startup sweep removed %d orphaned DuckDB spill artifact(s).", boot_removed)

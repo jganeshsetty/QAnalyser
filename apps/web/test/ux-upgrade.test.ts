@@ -394,6 +394,17 @@ describe("roadmapBuilder & archive_(3).zip screenshot fixes", () => {
     const doneFour = buildSimpleFourStageSummary(mockJob);
     expect(doneFour.stages.every((s) => s.state === "done")).toBe(true);
 
+    const expiredCompletedFour = buildSimpleFourStageSummary({ ...mockJob, status: "expired" });
+    expect(expiredCompletedFour.stages.every((s) => s.state === "done")).toBe(true);
+    const expiredNodes = buildCleaningRoadmap({
+      job: { ...mockJob, status: "expired" },
+      events: [],
+      fingerprint: null,
+      rules: null,
+      audit: null,
+    });
+    expect(expiredNodes.every((n) => n.state === "done")).toBe(true);
+
     expect(humanizeGateName("no_unexpected_empty_columns")).toBe("No columns accidentally emptied");
     expect(
       cleanGateDetail(

@@ -286,8 +286,27 @@ def build_critic_payload(
 
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if len(encoded) > max_bytes:
-        payload["appliedRules"] = payload["appliedRules"][:40]
-        payload["approvedRules"] = payload["approvedRules"][:50]
+        # Compact rationale strings & prioritize active/risky rules instead of dropping late rules.
+        for key in ("appliedRules", "approvedRules"):
+            entries = payload.get(key)
+            if isinstance(entries, list):
+                for item in entries:
+                    if isinstance(item, dict) and "rationale" in item:
+                        item["rationale"] = str(item.get("rationale") or "")[:64]
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > max_bytes:
+        _HIGH_PRIORITY_OPS = {
+            "recover_algebraic", "recover_functional_dep", "drop_column",
+            "mask_pii", "deduplicate_by_keys", "drop_exact_duplicates",
+            "impute_missing", "resolve_invalid_values",
+        }
+        app_rules = payload.get("appliedRules") or []
+        app_prio = [r for r in app_rules if isinstance(r, dict) and r.get("op") in _HIGH_PRIORITY_OPS]
+        app_rest = [r for r in app_rules if isinstance(r, dict) and r.get("op") not in _HIGH_PRIORITY_OPS]
+        payload["appliedRules"] = (app_prio + app_rest)[:60]
+        aprv_rules = payload.get("approvedRules") or []
+        aprv_prio = [r for r in aprv_rules if isinstance(r, dict) and (r.get("op") in _HIGH_PRIORITY_OPS or r.get("enabled"))]
+        payload["approvedRules"] = aprv_prio[:70]
         payload["columnDiffs"] = payload["columnDiffs"][:40]
         payload["columns"] = payload["columns"][:60]
         payload["fileSummaries"] = payload["fileSummaries"][:12]
@@ -375,7 +394,23 @@ def build_advisor_payload(
 
     encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     if len(encoded) > max_bytes:
-        payload["baselineRules"] = payload["baselineRules"][:50]
+        # Compact rationale text & drop disabled optional ml_prep rules first so critical late rules remain visible.
+        payload["baselineRules"] = [
+            {**r, "rationale": str(r.get("rationale") or "")[:64]}
+            for r in (payload.get("baselineRules") or [])
+            if isinstance(r, dict) and not (r.get("category") == "ml_prep" and not r.get("enabled"))
+        ]
+        encoded = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > max_bytes:
+        _HIGH_PRIORITY_OPS = {
+            "recover_algebraic", "recover_functional_dep", "drop_column",
+            "mask_pii", "deduplicate_by_keys", "drop_exact_duplicates",
+            "impute_missing", "resolve_invalid_values",
+        }
+        all_b = payload.get("baselineRules") or []
+        prio_b = [r for r in all_b if isinstance(r, dict) and r.get("op") in _HIGH_PRIORITY_OPS]
+        rest_b = [r for r in all_b if isinstance(r, dict) and r.get("op") not in _HIGH_PRIORITY_OPS and r.get("enabled")]
+        payload["baselineRules"] = (prio_b + rest_b)[:75]
         payload["columns"] = payload["columns"][:60]
         payload["fileSummaries"] = payload["fileSummaries"][:12]
         payload["schemaDrift"] = payload["schemaDrift"][:20]
@@ -417,7 +452,10 @@ def advise_pre_execution_recipe(
         max_bytes=settings.fingerprint_max_bytes,
     )
     requested_model = settings.gemini_model.strip() or _DEFAULT_GEMINI_MODEL
-    url = _GEMINI_ENDPOINT_TMPL.format(model=requested_model)
+    candidate_models = [requested_model]
+    for fb in _GEMINI_FALLBACK_MODELS:
+        if fb not in candidate_models:
+            candidate_models.append(fb)
     body = {
         "contents": [{"parts": [{"text": _build_advisor_prompt(payload)}]}],
         "generationConfig": {
@@ -431,23 +469,37 @@ def advise_pre_execution_recipe(
     }
 
     try:
+        resp = None
+        used_model = requested_model
         with httpx.Client(timeout=timeout_sec) as client:
-            resp = client.post(url, json=body, headers=headers)
+            for cand_model in candidate_models:
+                used_model = cand_model
+                url = _GEMINI_ENDPOINT_TMPL.format(model=cand_model)
+                resp = client.post(url, json=body, headers=headers)
+                if resp.status_code in (400, 404):
+                    detail = _extract_http_error_message(resp, settings.gemini_api_key)
+                    is_lookup = resp.status_code == 404 or any(
+                        tok in detail.lower() for tok in ("not found", "not supported", "unknown model")
+                    )
+                    if is_lookup and cand_model != candidate_models[-1]:
+                        continue
+                break
+        assert resp is not None
         if resp.status_code == 429:
             return AdvisorResult(
                 status="skipped_timeout_fallback",
                 note="AI Advisor unavailable (rate limited) — showing deterministic rules",
                 recipe=recipe,
-                model=requested_model,
+                model=used_model,
             )
         if resp.status_code >= 400:
             detail = _extract_http_error_message(resp, settings.gemini_api_key)
-            logger.warning("Gemini advisor HTTP %d (%s): %s", resp.status_code, requested_model, detail)
+            logger.warning("Gemini advisor HTTP %d (%s): %s", resp.status_code, used_model, detail)
             return AdvisorResult(
                 status="skipped_error",
                 note=f"AI Advisor unavailable (HTTP {resp.status_code}) — showing deterministic rules",
                 recipe=recipe,
-                model=requested_model,
+                model=used_model,
             )
 
         data = resp.json()
@@ -458,6 +510,7 @@ def advise_pre_execution_recipe(
             .get("text", "")
         )
         verdict = AdvisorVerdict.model_validate_json(_strip_json_code_fence(text))
+        requested_model = used_model
     except httpx.TimeoutException:
         return AdvisorResult(
             status="skipped_timeout_fallback",

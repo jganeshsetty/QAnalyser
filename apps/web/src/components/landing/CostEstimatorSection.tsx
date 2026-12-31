@@ -39,27 +39,27 @@ export function CostEstimatorSection({
       id: "large" as const,
       number: "02",
       tag: "1 GB – 100 GB",
-      title: "Large files",
-      subtitle: "Big exports and multi-file zipped folders.",
+      title: "Large cloud batch",
+      subtitle: "Configured for AWS Batch Spot (awaiting quota).",
       bullets: [
-        "Uploads in safe chunks that can resume if dropped",
-        "Uses a bigger cloud worker built for huge files",
-        "Streams to disk so big jobs do not run out of memory",
+        "Batch queue, image, & chunked S3 upload configured",
+        "AWS is currently not accepting the Spot quota increase request",
+        "For immediate > 1 GB jobs, use our local workstation guide on GitHub",
       ],
-      cta: "Upload Large File",
+      cta: "Open Workspace",
     },
     {
       id: "custom" as const,
       number: "03",
       tag: "Over 100 GB",
-      title: "Your own server",
-      subtitle: "Massive archives or private company setups.",
+      title: "Local workstation mode",
+      subtitle: "Massive archives cleaned directly on your machine.",
       bullets: [
-        "Run the same cleaning container on your own cloud",
-        "Keep full control over storage and file retention",
-        "Open source setup guide on GitHub",
+        "Clone QAnalyser from GitHub & run DuckDB out-of-core locally",
+        "No upload bottlenecks, 100% private disk spilling on your SSD",
+        "Step-by-step > 100 GB setup guide inside our README",
       ],
-      cta: "View on GitHub",
+      cta: "View >100 GB Guide",
     },
   ];
 
@@ -72,7 +72,7 @@ export function CostEstimatorSection({
             From small spreadsheets to 100 GB folders
           </h2>
           <p className="text-sm sm:text-base text-ink-muted">
-            Best for CSV and Excel (.xlsx) files — pack large datasets or folders into a ZIP archive under 1 GB. Move the slider to see how QAnalysis scales.
+            QAnalysis is a cloud SaaS best for CSV and Excel (.xlsx) files — pack datasets or folders into a ZIP archive under 1 GB for instant cloud processing, or run the local DuckDB engine from GitHub for 100 GB+ files.
           </p>
         </div>
 

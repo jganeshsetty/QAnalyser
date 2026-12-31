@@ -257,26 +257,26 @@ export function estimateJobTier(sizeMb: number): FileSizeTier {
     return {
       tier: "small",
       title: "Standard (under 1 GB)",
-      summary: "Starts right away for everyday spreadsheets, CSV exports, and smaller folders.",
+      summary: "Runs immediately on our live cloud SaaS server for everyday CSV, Excel, and ZIP files.",
       speedLabel: "Finishes in seconds to a few minutes",
-      workerLabel: "Standard cloud server",
+      workerLabel: "Live cloud SaaS worker",
     };
   }
   if (mb <= 102400) {
     return {
       tier: "large",
       title: "Large files (1 GB – 100 GB)",
-      summary: "Automatically switches to a bigger cloud machine built to handle huge files smoothly.",
-      speedLabel: "Built for large multi-million-row jobs",
-      workerLabel: "High-memory cloud worker (on demand)",
+      summary: "Configured for AWS Batch Spot, though AWS is not accepting the Spot quota increase request.",
+      speedLabel: "Use local workstation mode today",
+      workerLabel: "AWS Batch Spot (awaiting quota)",
     };
   }
   return {
     tier: "custom",
     title: "Over 100 GB",
-    summary: "For massive archives, run the QAnalysis container inside your own private cloud.",
-    speedLabel: "Scales to your own server limits",
-    workerLabel: "Self-hosted setup",
+    summary: "Clone QAnalyser from GitHub and run the out-of-core DuckDB engine directly on your computer.",
+    speedLabel: "No upload time — local SSD speed",
+    workerLabel: "Local GitHub workstation",
   };
 }
 

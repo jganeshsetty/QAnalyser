@@ -155,6 +155,9 @@ def _execute_step(
     cols = _table_columns(conn, prev_table)
 
     if step.kind == "drop_empty_rows":
+        if not cols:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return True, None, 0, prev_rows, 0, False, []
         conds = [
             f"({quote_raw_ident(c)} IS NOT NULL AND {normalized_text_expr(quote_raw_ident(c))} <> '')"
             for c in cols
@@ -209,6 +212,9 @@ def _execute_step(
     if step.kind == "drop_column":
         assert step.target_column is not None
         keep_cols = [quote_raw_ident(c) for c in cols if c != step.target_column]
+        if not keep_cols:
+            conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
+            return False, "Cannot drop the last remaining column in dataset", 0, prev_rows, 0, False, []
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT {', '.join(keep_cols)} FROM {prev_table}"
         )
@@ -450,7 +456,7 @@ def _execute_step(
         complete, matches = (int(chk[0] or 0), int(chk[1] or 0)) if chk else (0, 0)
         if complete < 10 or (matches / complete) < step.alg_min_match_rate:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
-            return False, f"Invariant match rate below threshold ({matches}/{complete})", 0, prev_rows, 0, False
+            return False, f"Invariant match rate below threshold ({matches}/{complete})", 0, prev_rows, 0, False, []
 
         if step.alg_relation == "multiply":
             cand_a = f"CASE WHEN {ea} IS NULL AND {eb} IS NOT NULL AND {ec} IS NOT NULL AND abs({eb}) > 1e-9 THEN ({ec} / {eb}) ELSE NULL END"
@@ -563,7 +569,7 @@ def _execute_step(
             x_expr = f"t.{qx}"
             aff_rev_sql = "0"
 
-        y_fill_val = f"CAST(f.__y_val AS {dep_dtype})" if dep_is_num else "f.__y_val"
+        y_fill_val = f"TRY_CAST(f.__y_val AS {dep_dtype})" if dep_is_num else "f.__y_val"
         y_expr = f"CASE WHEN NOT ({y_valid.replace(qy, f't.{qy}')}) AND f.__y_val IS NOT NULL THEN {y_fill_val} ELSE t.{qy} END"
 
         aff_row = conn.execute(
@@ -714,23 +720,24 @@ def _execute_step(
         derived = quote_ident(f"{step.target_column}_scaled")
         num_expr = f"CAST({qcol} AS DOUBLE)" if _column_is_numeric(conn, prev_table, step.target_column) else safe_double_expr(qcol)
         srow = conn.execute(
-            f"SELECT MIN({num_expr}), MAX({num_expr}), AVG({num_expr}), STDDEV_SAMP({num_expr}) FROM {prev_table}"
+            f"SELECT MIN({num_expr}), MAX({num_expr}), AVG({num_expr}), STDDEV_SAMP({num_expr}) "
+            f"FROM {prev_table} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})"
         ).fetchone()
-        if not srow or srow[0] is None:
+        if not srow or srow[0] is None or not all(x is None or math.isfinite(float(x)) for x in srow):
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
             return False, "No numeric values available for scaling", 0, prev_rows, 0, False, []
-        min_v, max_v, avg_v, std_v = (float(x) if x is not None else 0.0 for x in srow)
+        min_v, max_v, avg_v, std_v = (float(x) if x is not None and math.isfinite(float(x)) else 0.0 for x in srow)
         if step.scale_method == "minmax":
             span = max_v - min_v
             if span <= 0:
-                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE 0.0 END"
+                expr = f"CASE WHEN {num_expr} IS NULL OR NOT isfinite({num_expr}) THEN NULL ELSE 0.0 END"
             else:
-                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE round(({num_expr} - {min_v}) / {span}, 6) END"
+                expr = f"CASE WHEN {num_expr} IS NULL OR NOT isfinite({num_expr}) THEN NULL ELSE round(({num_expr} - {min_v}) / {span}, 6) END"
         else:
             if std_v <= 0:
-                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE 0.0 END"
+                expr = f"CASE WHEN {num_expr} IS NULL OR NOT isfinite({num_expr}) THEN NULL ELSE 0.0 END"
             else:
-                expr = f"CASE WHEN {num_expr} IS NULL THEN NULL ELSE round(({num_expr} - {avg_v}) / {std_v}, 6) END"
+                expr = f"CASE WHEN {num_expr} IS NULL OR NOT isfinite({num_expr}) THEN NULL ELSE round(({num_expr} - {avg_v}) / {std_v}, 6) END"
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, ({expr}) AS {derived} FROM {prev_table}"
         )
@@ -746,22 +753,28 @@ def _execute_step(
         if step.bin_strategy == "quantile":
             fracs = [i / n_bins for i in range(1, n_bins)]
             qrow = conn.execute(
-                f"SELECT approx_quantile({num_expr}, {fracs}) FROM {prev_table} WHERE {num_expr} IS NOT NULL"
+                f"SELECT approx_quantile({num_expr}, {fracs}) FROM {prev_table} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})"
             ).fetchone()
-            cuts = [float(x) for x in (qrow[0] or []) if x is not None] if qrow else []
+            raw_cuts = [float(x) for x in (qrow[0] or []) if x is not None and math.isfinite(float(x))] if qrow else []
         else:
-            mm = conn.execute(f"SELECT MIN({num_expr}), MAX({num_expr}) FROM {prev_table}").fetchone()
-            if not mm or mm[0] is None or mm[1] is None or float(mm[1]) <= float(mm[0]):
-                cuts = []
+            mm = conn.execute(
+                f"SELECT MIN({num_expr}), MAX({num_expr}) FROM {prev_table} WHERE {num_expr} IS NOT NULL AND isfinite({num_expr})"
+            ).fetchone()
+            if not mm or mm[0] is None or mm[1] is None or not math.isfinite(float(mm[0])) or not math.isfinite(float(mm[1])) or float(mm[1]) <= float(mm[0]):
+                raw_cuts = []
             else:
                 step_w = (float(mm[1]) - float(mm[0])) / n_bins
-                cuts = [float(mm[0]) + step_w * i for i in range(1, n_bins)]
+                raw_cuts = [float(mm[0]) + step_w * i for i in range(1, n_bins)]
+        cuts: list[float] = []
+        for c_val in raw_cuts:
+            if not cuts or c_val > cuts[-1]:
+                cuts.append(c_val)
         if not cuts:
             conn.execute(f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT * FROM {prev_table}")
             return False, "Insufficient variance for numeric binning", 0, prev_rows, 0, False, []
-        case_parts = [f"WHEN {num_expr} IS NULL THEN NULL"]
+        case_parts = [f"WHEN {num_expr} IS NULL OR NOT isfinite({num_expr}) THEN NULL"]
         for i, cut in enumerate(cuts):
-            case_parts.append(f"WHEN {num_expr} <= {cut} THEN {quote_sql_literal(labels[i])}")
+            case_parts.append(f"WHEN {num_expr} <= {cut} THEN {quote_sql_literal(labels[min(i, len(labels) - 1)])}")
         case_parts.append(f"ELSE {quote_sql_literal(labels[-1])}")
         conn.execute(
             f"CREATE OR REPLACE TEMP TABLE {next_table} AS SELECT *, (CASE {' '.join(case_parts)} END) AS {derived} FROM {prev_table}"
@@ -1067,20 +1080,26 @@ def _fuse_nonblocking_block(
     for bi, step in enumerate(block):
         cte_name = f"_fq_{bi}"
         if step.kind == "drop_empty_rows":
-            conds = [
-                f"({quote_raw_ident(c)} IS NOT NULL AND {normalized_text_expr(quote_raw_ident(c))} <> '')"
-                for c in cols
-            ]
-            ctes.append(f"{cte_name} AS (SELECT * FROM {src} WHERE {' OR '.join(conds)})")
+            if not cols:
+                ctes.append(f"{cte_name} AS (SELECT * FROM {src})")
+            else:
+                conds = [
+                    f"({quote_raw_ident(c)} IS NOT NULL AND {normalized_text_expr(quote_raw_ident(c))} <> '')"
+                    for c in cols
+                ]
+                ctes.append(f"{cte_name} AS (SELECT * FROM {src} WHERE {' OR '.join(conds)})")
         elif step.kind == "drop_column":
             assert step.target_column is not None
             keep_cols = [c for c in cols if c != step.target_column]
-            cols = keep_cols
-            orig_by_live.pop(step.target_column, None)
-            live_types.pop(step.target_column, None)
-            ctes.append(
-                f"{cte_name} AS (SELECT {', '.join(quote_raw_ident(c) for c in cols)} FROM {src})"
-            )
+            if not keep_cols:
+                ctes.append(f"{cte_name} AS (SELECT {', '.join(quote_raw_ident(c) for c in cols)} FROM {src})")
+            else:
+                cols = keep_cols
+                orig_by_live.pop(step.target_column, None)
+                live_types.pop(step.target_column, None)
+                ctes.append(
+                    f"{cte_name} AS (SELECT {', '.join(quote_raw_ident(c) for c in cols)} FROM {src})"
+                )
         elif step.kind == "rename_column":
             assert step.target_column is not None and step.new_name is not None
             select_list = [
